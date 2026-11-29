@@ -10,6 +10,10 @@
  * LOST, MSG, rejected:). Discovery lines ("DISCOVERY join/lost ...") and
  * diagnostics go to stderr.
  *
+ * Split: chat.c owns the sockets, the peer table and the poll loop (rung 1).
+ * mesh.c makes the rung 2 decisions (beacons, who connects, dedup, expiry)
+ * and calls back into chat.c to connect, add and drop connections.
+ *
  * Memory: this program never calls malloc. All buffers are static or on
  * main's stack, sized for the protocol maximum, with their owner stated.
  * (getifaddrs in discovery.c allocates, and frees before it returns.) */
@@ -26,8 +30,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include "discovery.h"
-#include "known.h"
+#include "mesh.h"
 #include "netio.h"
 #include "peers.h"
 #include "peers_api.h"
@@ -57,16 +60,6 @@ struct line_buf {
     size_t len;
 };
 
-/* Discovery state. Owner: chat.c (static storage, g_disc). */
-struct discovery {
-    int udp_fd;                           /* -1 if discovery could not start */
-    uint32_t my_id;
-    uint8_t beacon[BEACON_LEN];           /* our beacon, built once */
-    long next_beacon_ms;
-    const struct in_addr *override;       /* NULL, or &options.broadcast */
-    struct known_list known;
-};
-
 /* Set by SIGINT/SIGTERM; the loop does the actual shutdown. */
 static volatile sig_atomic_t g_stop = 0;
 
@@ -77,7 +70,6 @@ static uint8_t g_rx[FRAME_MAX_PAYLOAD];
 /* Build buffer for outgoing HELLO / MESSAGE payloads. Owner: chat.c. */
 static uint8_t g_tx[FRAME_MAX_PAYLOAD];
 
-static struct discovery g_disc;
 static const char *g_nick;                /* points into argv, never freed */
 static long g_rejected = 0;
 
@@ -93,7 +85,7 @@ static void usage(void)
                     " [--listen-only] [--seconds N] [--broadcast ADDR]\n");
 }
 
-static long now_ms(void)
+long now_ms(void)
 {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -216,7 +208,7 @@ fail:
 /* connect() with a time limit: the socket is non-blocking only while
  * connecting, then back to blocking for read_all/write_all.
  * Returns the fd (the caller then owns it) or -1 with errno set. */
-static int connect_peer(const struct sockaddr_in *sa)
+int connect_peer(const struct sockaddr_in *sa)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     int flags, err = 0;
@@ -279,37 +271,11 @@ static int send_bye(int fd)
     return frame_write(fd, &f);
 }
 
-/* ---------- discovery bookkeeping ---------- */
-
-static void print_lost(struct known *k, const char *why)
-{
-    if (k->lost_announced)
-        return;                           /* exactly one loss line per peer */
-    fprintf(stderr, "DISCOVERY lost nick=%s id=%08x reason=%s\n",
-            k->nick, (unsigned)k->id, why);
-    k->lost_announced = 1;
-}
-
-/* Closes peer[i]'s socket and removes it from the table. why is the loss
- * reason for the discovery line ("closed", "bye", "reject"), or NULL at our
- * own shutdown. */
-static void drop_peer(struct peers *p, size_t i, const char *why)
-{
-    struct known *k = known_find_fd(&g_disc.known, p->peer[i].fd);
-
-    if (k != NULL) {
-        if (why != NULL)
-            print_lost(k, why);
-        k->fd = -1;
-        k->state = KNOWN_DONE;            /* never reconnect to this instance */
-    }
-    close(p->peer[i].fd);
-    peers_remove(p, i);
-}
+/* ---------- connections (also called by mesh.c) ---------- */
 
 /* Takes ownership of a freshly connected or accepted fd.
  * Returns 0, or -1 if the table was full (fd is then closed). */
-static int add_connection(struct peers *p, int fd)
+int add_connection(struct peers *p, int fd)
 {
     if (peers_add(p, fd) < 0) {
         fprintf(stderr, "chat: peer table full, refusing fd %d\n", fd);
@@ -325,171 +291,14 @@ static int add_connection(struct peers *p, int fd)
     return 0;
 }
 
-static void link_known(struct known *k, int fd)
+/* Closes peer[i]'s socket and removes it from the table. why is the loss
+ * reason for the discovery line ("closed", "bye", "reject"), or NULL at our
+ * own shutdown. */
+void drop_peer(struct peers *p, size_t i, const char *why)
 {
-    k->fd = fd;
-    k->state = KNOWN_LINKED;
-}
-
-/* k is a heard instance with no connection yet (KNOWN_SEEN). Find out if
- * one of our connections already belongs to it; if not, connect when the
- * connect rule says it is our turn. This is the dedup: never two
- * connections to one instance. */
-static void link_or_connect(struct peers *p, struct known *k)
-{
-    struct sockaddr_in sa;
-
-    for (size_t i = 0; i < p->count; i++) {
-        struct peer *pr = &p->peer[i];
-        struct sockaddr_in pa;
-        socklen_t len = sizeof pa;
-
-        if (known_find_fd(&g_disc.known, pr->fd) != NULL)
-            continue;                     /* belongs to another instance */
-        if (getpeername(pr->fd, (struct sockaddr *)&pa, &len) < 0)
-            continue;
-        if (!same_host(pa.sin_addr, k->ip))
-            continue;
-        /* (a) we connected to it (--connect): remote port = its TCP port */
-        if (ntohs(pa.sin_port) == k->port) {
-            link_known(k, pr->fd);
-            return;
-        }
-        /* (c) a connection from that host with no HELLO yet: it may be this
-         * instance. Decide at its next beacon instead of risking a
-         * duplicate connection. */
-        if (pr->nick[0] == '\0')
-            return;
-        /* (b) it connected to us: same host and the HELLO nick matches */
-        if (strcmp(pr->nick, k->nick) == 0) {
-            link_known(k, pr->fd);
-            return;
-        }
-    }
-
-    /* Connect rule: only the instance with the LOWER id connects. */
-    if (g_disc.my_id >= k->id)
-        return;                           /* it will connect to us */
-
-    memset(&sa, 0, sizeof sa);
-    sa.sin_family = AF_INET;
-    sa.sin_addr = k->ip;
-    sa.sin_port = htons(k->port);
-    {
-        int fd = connect_peer(&sa);
-        if (fd < 0) {
-            fprintf(stderr, "chat: connect to %s (id %08x) failed: %s\n",
-                    k->nick, (unsigned)k->id, strerror(errno));
-            return;                       /* still KNOWN_SEEN: retry next beacon */
-        }
-        if (add_connection(p, fd) == 0)
-            link_known(k, fd);
-    }
-}
-
-/* The UDP socket is readable: take one datagram. */
-static void handle_beacon(struct peers *p)
-{
-    uint8_t buf[BEACON_LEN + 1];          /* +1 so an 81-byte datagram is seen */
-    struct sockaddr_in from;
-    socklen_t from_len = sizeof from;
-    struct beacon b;
-    struct known *k;
-    ssize_t r;
-    long now = now_ms();
-
-    r = recvfrom(g_disc.udp_fd, buf, sizeof buf, 0,
-                 (struct sockaddr *)&from, &from_len);
-    if (r < 0)
-        return;
-    if (beacon_parse(buf, (size_t)r, &b) != 0)
-        return;                           /* not exactly a valid beacon: drop */
-    if (b.instance_id == g_disc.my_id)
-        return;                           /* our own */
-
-    k = known_find_id(&g_disc.known, b.instance_id);
-    if (k == NULL) {
-        k = known_add(&g_disc.known, &b, from.sin_addr, now);
-        if (k == NULL) {
-            fprintf(stderr, "chat: discovery list full\n");
-            return;
-        }
-        fprintf(stderr, "DISCOVERY join nick=%s id=%08x addr=%s:%u\n",
-                k->nick, (unsigned)k->id, inet_ntoa(from.sin_addr),
-                (unsigned)k->port);
-    } else if ((ntohl(k->ip.s_addr) >> 24) != 127) {
-        /* The same instance is heard from 127.0.0.1 and from its Wi-Fi
-         * address; once we have the loopback one, keep it. */
-        k->ip = from.sin_addr;
-    }
-    k->last_heard_ms = now;
-
-    if (k->state == KNOWN_SEEN)
-        link_or_connect(p, k);
-}
-
-/* A peer not heard for 10 s is lost (this is what catches "wireless off":
- * TCP itself stays silent for minutes). */
-static void expire_known(struct peers *p)
-{
-    long now = now_ms();
-
-    for (int j = 0; j < KNOWN_MAX; j++) {
-        struct known *k = &g_disc.known.k[j];
-        if (!k->used || now - k->last_heard_ms < BEACON_EXPIRY_MS)
-            continue;
-        print_lost(k, "expired");
-        if (k->fd >= 0) {
-            for (size_t i = 0; i < p->count; i++) {
-                if (p->peer[i].fd == k->fd) {
-                    printf("LOST fd=%d\n", k->fd);
-                    drop_peer(p, i, NULL);
-                    break;
-                }
-            }
-        }
-        known_remove(k);
-    }
-}
-
-static void maybe_send_beacon(void)
-{
-    long now = now_ms();
-
-    if (g_disc.udp_fd < 0 || now < g_disc.next_beacon_ms)
-        return;
-    if (beacon_send_all(g_disc.udp_fd, g_disc.beacon, g_disc.override) == 0)
-        fprintf(stderr, "chat: no beacon could be sent\n");
-    g_disc.next_beacon_ms = now + BEACON_INTERVAL_MS;
-}
-
-static void start_discovery(const struct options *o)
-{
-    struct beacon me;
-
-    memset(&g_disc, 0, sizeof g_disc);
-    for (int j = 0; j < KNOWN_MAX; j++)
-        g_disc.known.k[j].fd = -1;
-    g_disc.override = o->has_broadcast ? &o->broadcast : NULL;
-    g_disc.udp_fd = -1;
-
-    if (discovery_random_id(&g_disc.my_id) != 0) {
-        perror("chat: /dev/urandom; discovery off");
-        return;
-    }
-    g_disc.udp_fd = discovery_open();
-    if (g_disc.udp_fd < 0) {
-        perror("chat: UDP 47474; discovery off");
-        return;
-    }
-    memset(&me, 0, sizeof me);
-    me.tcp_port = (uint16_t)o->port;
-    me.instance_id = g_disc.my_id;
-    memcpy(me.nick, o->nick, strlen(o->nick) + 1);
-    beacon_build(g_disc.beacon, &me);
-    g_disc.next_beacon_ms = now_ms();     /* first beacon right away */
-    fprintf(stderr, "DISCOVERY self nick=%s id=%08x port=%d\n",
-            o->nick, (unsigned)g_disc.my_id, o->port);
+    mesh_forget_fd(p->peer[i].fd, why);   /* discovery's side of the loss */
+    close(p->peer[i].fd);
+    peers_remove(p, i);
 }
 
 /* ---------- receiving ---------- */
@@ -657,8 +466,8 @@ static int poll_timeout(long deadline)
         if (deadline - now < timeout)
             timeout = deadline - now;
     }
-    if (g_disc.udp_fd >= 0) {
-        long to_beacon = g_disc.next_beacon_ms - now;
+    if (mesh_fd() >= 0) {
+        long to_beacon = mesh_next_beacon_ms() - now;
         if (to_beacon < 0)
             to_beacon = 0;
         if (to_beacon < timeout)
@@ -692,7 +501,7 @@ int main(int argc, char **argv)
     peers_init(&p, listen_fd);
     in.fd = o.listen_only ? -1 : STDIN_FILENO;
     in.len = 0;
-    start_discovery(&o);
+    mesh_start(o.nick, o.port, o.has_broadcast ? &o.broadcast : NULL);
 
     for (int c = 0; c < o.nconnect; c++) {
         int fd = connect_peer(&o.connect_to[c]);
@@ -710,8 +519,7 @@ int main(int argc, char **argv)
         struct pollfd extra[2];           /* [0] stdin, [1] UDP beacons */
         int timeout, r;
 
-        maybe_send_beacon();
-        expire_known(&p);
+        mesh_tick(&p);                    /* beacon due? anyone expired? */
         timeout = poll_timeout(deadline);
         if (timeout < 0)
             break;                        /* --seconds is up */
@@ -719,7 +527,7 @@ int main(int argc, char **argv)
         extra[0].fd = in.fd;
         extra[0].events = POLLIN;
         extra[0].revents = 0;
-        extra[1].fd = g_disc.udp_fd;
+        extra[1].fd = mesh_fd();
         extra[1].events = POLLIN;
         extra[1].revents = 0;
         r = peers_poll(&p, extra, 2, timeout);
@@ -744,7 +552,7 @@ int main(int argc, char **argv)
         if (extra[0].revents & (POLLIN | POLLHUP | POLLERR))
             handle_stdin(&p, &in);
         if (extra[1].revents & POLLIN)
-            handle_beacon(&p);
+            mesh_handle_beacon(&p);
     }
 
     /* Clean shutdown: BYE to everyone, close everything, last line. */
@@ -754,8 +562,7 @@ int main(int argc, char **argv)
         drop_peer(&p, i, NULL);
     }
     close(listen_fd);
-    if (g_disc.udp_fd >= 0)
-        close(g_disc.udp_fd);
+    mesh_stop();
     printf("rejected: %ld\n", g_rejected);
     return 0;
 }
