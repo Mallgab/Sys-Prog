@@ -116,7 +116,7 @@ Ownership rule: every buffer is static or on the stack and belongs to the file t
 | C6 | Persistent history (optional) | not done | |
 | C7 | Several peers at once | `peers.c` table (16 peers); `--connect` repeatable; discovery mesh | acceptance 5, 10 |
 | C8 | **TODO: wording from the spec** | | |
-| C9 | A peer that disappears | read of 0 → `LOST` (`handle_peer`); 10 s beacon expiry (`expire_known`); one loss line per instance (`print_lost`) | acceptance 5, 11 |
+| C9 | A peer that disappears | read of 0 → `LOST` (`handle_peer` in `chat.c`); 10 s beacon expiry (`expire_known` in `mesh.c`); one loss line per instance (`print_lost` in `mesh.c`) | acceptance 5, 11 |
 | C10 | Clean under ASan/UBSan/Valgrind | `make debug`; valgrind in CI | acceptance 7; ASan mesh run in `week12/notes.md` |
 | C11 | Twist against a classmate's program (optional) | twist: none | |
 
@@ -132,7 +132,8 @@ Module layout: week12/netio.c holds read_all, write_all and the seven-step decod
 | `week12/payload.c` | HELLO and MESSAGE build/parse, XOR layer |
 | `week12/peers.c` | the fixed peer table and `peers_poll` |
 | `week12/discovery.c`, `known.c` | beacons, the UDP socket, the instance_id → connection list |
-| `week12/chat.c` | options, the poll loop, the connect rule, dedup, expiry, shutdown |
+| `week12/chat.c` | rung 1: options, sockets, the peer table's connections, the poll loop, stdin, incoming frames, shutdown |
+| `week12/mesh.c` | rung 2 decisions: beacons heard → the connect rule, dedup (`link_or_connect`), expiry; calls back into `chat.c` to connect, add and drop connections (`mesh.h`) |
 | `week12/framedump.c` | reads frames from stdin and prints the decoder's verdict |
 | `week12/tests/` | test frames, `run_tests.sh`, `acceptance.sh` |
 | `week12/bench/` | `beacon_rtt.c` and `perf.sh` for `PERFORMANCE.md` |

@@ -85,3 +85,19 @@ What I did:
 - TODO: check the CI run on GitHub Actions is green on the final commit.
 - Done (29.11.2026): demo parts E1-E6 between my Mac (172.20.10.2) and the Kali VM (172.20.10.3, bridged) on a phone hotspot: discovery with one connection (the lower id, the Mac, connected), messages both ways, kill -9, restart, network adapter off -> expiry, and the hostile `huge.bin` refused while the real peer kept talking.
 - Done (29.11.2026, Kali VM): `make -C week12 acceptance` on Linux gave 44 passed, 0 failed, 0 skipped, including the valgrind checks 7 and 8 (good and evil frame: the same 1 alloc / 1 free, 4096 bytes, which is stdio's buffer).
+
+### Split of chat.c (29.11.2026)
+
+What the AI did:
+- Moved the rung 2 logic out of `chat.c` (761 -> 568 lines) into `week12/mesh.c` and `mesh.h`:
+  `handle_beacon` (now `mesh_handle_beacon`), `link_or_connect`, `expire_known`,
+  `maybe_send_beacon`, `print_lost` and the discovery state `g_disc`. The function bodies moved
+  unchanged; only names and parameters changed. `chat.c` keeps the sockets, the peer table and
+  the poll loop, and exports `now_ms`, `connect_peer`, `add_connection` and `drop_peer` to mesh.c.
+- Checked: zero warnings, `make test` 8/8, a 3-instance mesh under ASan/UBSan with no reports,
+  and `make acceptance` on macOS: 41 passed, 0 failed, 3 skipped (valgrind), once no other chat was
+  running. While my Kali VM chat was still on the hotspot, checks 9-10 failed only because the
+  test chats correctly discovered and connected to it.
+
+What I did:
+- TODO: read `mesh.h` first, then `mesh.c`, and be able to explain why the split runs both ways.
