@@ -1,12 +1,14 @@
 # Compiled programs: never commit them. "fresh clone -> make" must build them.
 week12/chat
 week12/framedump
+week12/bench/beacon_rtt
 *.o
 *.dSYM/
 
 # Logs and captures produced by make test / acceptance.sh
 *.log
 week12/tests/out/
+week12/bench/out/
 wire.bin
 
 # Throwaway experiment programs

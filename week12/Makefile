@@ -2,6 +2,7 @@
 #   make              both programs
 #   make test         the 8 framedump cases
 #   make acceptance   the grader-style checks (tests/acceptance.sh)
+#   make bench        the PERFORMANCE.md measurements (bench/perf.sh)
 #   make debug        rebuild with AddressSanitizer + UBSan
 #   make clean
 
@@ -17,7 +18,7 @@ HEADERS  = ../skeleton/frame.h ../skeleton/netio.h ../skeleton/peers.h \
 # Objects shared by both programs.
 COMMON   = frame.o netio.o payload.o
 
-.PHONY: all test acceptance debug clean
+.PHONY: all test acceptance bench debug clean
 
 all: framedump chat
 
@@ -36,11 +37,17 @@ test: framedump
 acceptance:
 	bash tests/acceptance.sh
 
+bench/beacon_rtt: bench/beacon_rtt.c discovery.o frame.o netio.o $(HEADERS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPT) $(LDFLAGS) -o $@ bench/beacon_rtt.c discovery.o frame.o netio.o
+
+bench: chat framedump bench/beacon_rtt
+	bash bench/perf.sh
+
 debug:
 	$(MAKE) clean
 	$(MAKE) OPT="-O0 -g -fsanitize=address,undefined -fno-omit-frame-pointer" \
 	        LDFLAGS="-fsanitize=address,undefined"
 
 clean:
-	rm -f framedump chat *.o
-	rm -rf tests/out *.dSYM
+	rm -f framedump chat *.o bench/beacon_rtt
+	rm -rf tests/out bench/out *.dSYM bench/*.dSYM
