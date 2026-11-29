@@ -46,3 +46,24 @@ What I did:
 - TODO: check HELLO nick_len width and the XOR key alignment against the official spec.
 - TODO: paste the real class key and the official headers, then rerun `make test` and `make acceptance`.
 - TODO: run `ss-count-three-peers` on Linux.
+
+### Phase 2: rung 2 discovery (29.11.2026)
+
+What the AI did:
+- Wrote `discovery.c/.h`: the 80-byte beacon codec, the shared UDP socket (SO_REUSEADDR, plus
+  SO_REUSEPORT on macOS), the broadcast list from `getifaddrs`, and `same_host`.
+  Wrote `known.c/.h`: the instance_id -> connection list.
+- Extended `chat.c` with beacons in the same poll loop, the connect rule, dedup (rules a/b/c in
+  `link_or_connect`), 10 s expiry, one loss line per instance, `--broadcast`, and a 1 s
+  connect timeout. Changed my stand-in `peers_poll` to take several extra descriptors.
+- Measured on macOS: 127.255.255.255 is silently dropped (`notes.md`), so on one Mac,
+  discovery runs over en0's broadcast.
+- Tests: the Phase 1 checks still pass unchanged, and the dedup with `--connect` was repeated
+  6 times (both id orders, always 1 connection). Added checks 9-12: discovery without
+  --connect, a 3-instance mesh, kill -9 + restart + SIGSTOP expiry, and a hostile frame with
+  a real peer. Result on macOS: 41 passed, 0 failed, 3 skipped. A 3-instance mesh under
+  ASan/UBSan printed no reports.
+
+What I did:
+- TODO: run the two-machine hotspot demo with a partner, and the hostile `nc` from the other machine.
+- TODO: confirm on Linux that several instances on one machine all receive the broadcast.

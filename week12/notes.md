@@ -26,7 +26,11 @@ ss-count-three-peers: **TODO (Linux):** run `ss -tn state established '( sport =
 
 lost-lines: acceptance test 5, with two `nc` peers killed by `pkill -9 -x nc`. chat printed **2** lines, `LOST fd=4` and `LOST fd=5`, one per peer, as soon as the kernel closed their sockets (read returned 0). Then a third `nc` sent good.bin and chat printed `OK type=0x12 payload_len=0` and exited 0. With three peers killed by an alarm, it printed `LOST fd=5`, `LOST fd=4`, `LOST fd=6`. The order follows the downward loop over the table.
 
-beacon-bytes: **TODO (Phase 2):** the beacon is not implemented yet. Expected size: 80 bytes per datagram (4+1+1+2+4+32+4+32). Measure it with `tcpdump -i lo0 -X udp port 47474` once it exists.
+beacon-bytes: one beacon from `./chat --nick x` (port 47475), captured by a Python UDP socket on 47474: **80 bytes** from 192.168.243.4:
+```
+52 42 53 43 | 01 | 01 | b9 73 | 7c 85 5b 67 | 00 x32 | 00 00 00 01 | 78 00 x31
+magic         ver  type  47475   instance_id   key      nick_len=1    "x" + zero padding
+```
 
 read-all-clean-end: `read_all(0, buf, 12)` in a loop on stdin:
 ```
@@ -44,3 +48,7 @@ downward loop removing all 4: 0 left
 Going upward, the peer that is moved into slot i is never visited, so half the peers are skipped. Going downward, the moved peer has already been visited.
 
 known-limit (extra, measured): one `nc` sends 11 header bytes and holds the connection for 4 s. A second chat connects 0.5 s later, sends "are you there" and exits at 17:42:32 after 2 s. The listener prints nothing for that second peer (no `PEER`, no `MSG`) until the `nc` closes and the stalled `read_all` returns 11 (`REJECT reason=truncated want=12 got=11`). Only then do `PEER fd=4` and `MSG m 17:42:31 are you there` appear. The kernel had queued the connection and its bytes the whole time. The fix is per-peer buffers with O_NONBLOCK (hard tier).
+
+beacon-share-port (Phase 2, measured on macOS): two UDP sockets bound to 0.0.0.0:47474. With SO_REUSEADDR only, the second `bind` fails with `Address already in use`. With SO_REUSEADDR + SO_REUSEPORT, both bind, and a broadcast to the en0 address 192.168.243.255 reaches **both** sockets. So `discovery.c` sets SO_REUSEPORT on macOS/BSD. On Linux, SO_REUSEADDR alone is enough. **TODO (Linux):** confirm that two instances on Linux both receive the broadcast.
+
+loopback-broadcast-macos (Phase 2, measured): on macOS, `sendto(127.255.255.255:47474)` returns 80 (success), but **no socket receives it**. `lo0` has flags `UP,LOOPBACK,RUNNING,MULTICAST` and no BROADCAST. One-machine discovery on a Mac therefore works only through an up interface's broadcast address (en0 here). All the beacons above arrived from 192.168.243.4, not 127.0.0.1. On Linux, 127.255.255.255 is delivered. With Wi-Fi off and no other interface up, two instances on one Mac do not find each other; `--connect` still works.
