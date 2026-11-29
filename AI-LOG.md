@@ -45,7 +45,7 @@ What I did:
 - TODO: read every file and be able to explain the poll loop and the decoder line by line.
 - TODO: check HELLO nick_len width and the XOR key alignment against the official spec.
 - TODO: paste the real class key and the official headers, then rerun `make test` and `make acceptance`.
-- TODO: run `ss-count-three-peers` on Linux.
+- Done (29.11.2026, Kali VM): ran `ss-count-three-peers` on Linux, 6 lines for a 3-peer mesh (`notes.md`).
 
 ### Phase 2: rung 2 discovery (29.11.2026)
 
@@ -66,7 +66,7 @@ What the AI did:
 
 What I did:
 - TODO: run the two-machine hotspot demo with a partner, and the hostile `nc` from the other machine.
-- TODO: confirm on Linux that several instances on one machine all receive the broadcast.
+- Done (29.11.2026, Kali VM): three instances on one Linux machine all received the broadcast (`notes.md`, beacon-share-port).
 
 ### Phase 3: defense deliverables (29.11.2026)
 
@@ -83,3 +83,5 @@ What the AI did:
 What I did:
 - TODO: fill in C4 and C8 from the spec, and the hotspot rows in `PERFORMANCE.md`.
 - TODO: check the CI run on GitHub Actions is green on the final commit.
+- Done (29.11.2026): demo parts E1-E6 between my Mac (172.20.10.2) and the Kali VM (172.20.10.3, bridged) on a phone hotspot: discovery with one connection (the lower id, the Mac, connected), messages both ways, kill -9, restart, network adapter off -> expiry, and the hostile `huge.bin` refused while the real peer kept talking.
+- Done (29.11.2026, Kali VM): `make -C week12 acceptance` on Linux gave 44 passed, 0 failed, 0 skipped, including the valgrind checks 7 and 8 (good and evil frame: the same 1 alloc / 1 free, 4096 bytes, which is stdio's buffer).

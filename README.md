@@ -109,7 +109,7 @@ Ownership rule: every buffer is static or on the stack and belongs to the file t
 | | Capability | Where it is met | Evidence |
 |---|---|---|---|
 | C1 | Two terminals on one machine | `chat.c`: `connect_peer`, `add_connection`, `send_line`, `handle_peer` | acceptance 2, 4, 9 |
-| C2 | Two machines | `discovery.c`: `beacon_send_all` broadcasts on every up interface; `--connect IP:PORT` | hotspot demo: **TODO (me)** |
+| C2 | Two machines | `discovery.c`: `beacon_send_all` broadcasts on every up interface; `--connect IP:PORT` | Mac ↔ Kali VM (bridged) over a phone hotspot, 29.11.2026: discovery, messages, kill -9, restart, adapter off → `expired`, hostile `nc` refused; two physical computers: **TODO (partner demo)** |
 | C3 | Dynamic memory with a stated ownership rule, no leaks | no `malloc` at all; ownership comments on every buffer (`g_rx`, `g_tx` in `chat.c`, `g_wire` in `netio.c`, `g_payload` in `framedump.c`); `getifaddrs`/`freeifaddrs` in `discovery.c` | acceptance 7 (valgrind: 0 leaks), 8 (an evil length allocates nothing) |
 | C4 | **TODO: wording from the spec** | | |
 | C5 | Hostile and unknown input survived | `netio.c`: `frame_read_report` (limit checked before reading); `payload.c`: `hello_parse`, `message_parse`; `discovery.c`: `beacon_parse` | `make test` (8 cases), acceptance 3, 8, 12 |
