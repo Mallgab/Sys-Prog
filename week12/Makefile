@@ -12,7 +12,7 @@ CPPFLAGS = -I../skeleton -I.
 LDFLAGS  =
 
 HEADERS  = ../skeleton/frame.h ../skeleton/netio.h ../skeleton/peers.h \
-           proto.h peers_api.h classkey.h
+           proto.h peers_api.h classkey.h discovery.h known.h
 
 # Objects shared by both programs.
 COMMON   = frame.o netio.o payload.o
@@ -24,8 +24,8 @@ all: framedump chat
 framedump: framedump.o $(COMMON)
 	$(CC) $(OPT) $(LDFLAGS) -o $@ framedump.o $(COMMON)
 
-chat: chat.o peers.o $(COMMON)
-	$(CC) $(OPT) $(LDFLAGS) -o $@ chat.o peers.o $(COMMON)
+chat: chat.o peers.o discovery.o known.o $(COMMON)
+	$(CC) $(OPT) $(LDFLAGS) -o $@ chat.o peers.o discovery.o known.o $(COMMON)
 
 %.o: %.c $(HEADERS)
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(OPT) -c -o $@ $<

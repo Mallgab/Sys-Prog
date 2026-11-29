@@ -23,9 +23,13 @@ int peers_add(struct peers *p, int fd);
  * removes while iterating must run downward. Does NOT close the fd. */
 void peers_remove(struct peers *p, size_t i);
 
-/* poll()s slot 0, every peer and one extra descriptor (stdin; fd -1 means
- * "skip"). Copies revents back into p->pfd[] and extra->revents.
+#define PEERS_EXTRA_MAX 4
+
+/* poll()s slot 0, every peer and nextra extra descriptors (stdin, the UDP
+ * beacon socket; an fd of -1 means "skip"). Copies revents back into
+ * p->pfd[] and extra[]. nextra must be <= PEERS_EXTRA_MAX.
  * Returns poll()'s result; -1 with errno EINTR goes back to the caller. */
-int peers_poll(struct peers *p, struct pollfd *extra, int timeout_ms);
+int peers_poll(struct peers *p, struct pollfd *extra, size_t nextra,
+               int timeout_ms);
 
 #endif

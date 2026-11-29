@@ -50,24 +50,27 @@ void peers_remove(struct peers *p, size_t i)
     p->count--;
 }
 
-int peers_poll(struct peers *p, struct pollfd *extra, int timeout_ms)
+int peers_poll(struct peers *p, struct pollfd *extra, size_t nextra,
+               int timeout_ms)
 {
-    struct pollfd fds[PEERS_MAX + 2];
-    nfds_t n = 0;
+    struct pollfd fds[PEERS_MAX + 1 + PEERS_EXTRA_MAX];
+    size_t base = p->count + 1;           /* slot 0 + the peers */
     int r;
 
-    for (size_t i = 0; i <= p->count; i++)
-        fds[n++] = p->pfd[i];
-    if (extra != NULL)
-        fds[n++] = *extra;          /* poll() skips it when extra->fd < 0 */
+    if (nextra > PEERS_EXTRA_MAX)
+        nextra = PEERS_EXTRA_MAX;
+    for (size_t i = 0; i < base; i++)
+        fds[i] = p->pfd[i];
+    for (size_t e = 0; e < nextra; e++)
+        fds[base + e] = extra[e];         /* poll() skips an fd < 0 */
 
-    r = poll(fds, n, timeout_ms);
+    r = poll(fds, (nfds_t)(base + nextra), timeout_ms);
     if (r < 0)
-        return -1;                  /* EINTR: the caller checks its flag */
+        return -1;                        /* EINTR: the caller checks its flag */
 
-    for (size_t i = 0; i <= p->count; i++)
+    for (size_t i = 0; i < base; i++)
         p->pfd[i].revents = fds[i].revents;
-    if (extra != NULL)
-        extra->revents = fds[n - 1].revents;
+    for (size_t e = 0; e < nextra; e++)
+        extra[e].revents = fds[base + e].revents;
     return r;
 }
