@@ -67,3 +67,19 @@ What the AI did:
 What I did:
 - TODO: run the two-machine hotspot demo with a partner, and the hostile `nc` from the other machine.
 - TODO: confirm on Linux that several instances on one machine all receive the broadcast.
+
+### Phase 3: defense deliverables (29.11.2026)
+
+What the AI did:
+- Rewrote `README.md`: usage, the stdout grammar, a protocol section (frame, HELLO, MESSAGE, BYE,
+  XOR layer, beacon), the rung claimed (2), the capability map C1-C11, the concurrency, connect
+  and ownership rules, and known limits. C4 and C8 are left for me (wording from the spec).
+- Wrote `week12/bench/beacon_rtt.c` and `week12/bench/perf.sh` (`make -C week12 bench`), ran
+  them on my Mac and wrote `PERFORMANCE.md`: median beacon round trip 22.2 us, about 110 000
+  frames/s, and 44 bytes per 20-character message.
+- Found and removed a stray copy of acceptance checks 9-12 inside check 1's "build failed" branch
+  (added by mistake in Phase 2; it ran only when the build failed).
+
+What I did:
+- TODO: fill in C4 and C8 from the spec, and the hotspot rows in `PERFORMANCE.md`.
+- TODO: check the CI run on GitHub Actions is green on the final commit.
