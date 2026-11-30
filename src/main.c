@@ -15,7 +15,9 @@
  * Exception: if 6 s after its first beacon the lower one still has not
  * connected, the higher one connects anyway. That happens when the lower
  * one cannot reach us (it sits behind NAT, e.g. Linux on a Chromebook or in
- * WSL, or our firewall blocks it), but we can reach it. If both connect at
+ * WSL, or our firewall blocks it), but we can reach it. Not if anything at
+ * its address ever connected to us: then it CAN reach us, and it stayed
+ * away for a reason (e.g. it refused our key). If both connect at
  * once, both sides keep the connection the LOWER id started (on_hello).
  *
  * Every frame payload is encrypted (crypto.h) unless --plain is given.
@@ -63,6 +65,8 @@ struct app {
     struct peers peers;
     struct line_buf in;
     uint32_t next_file_id;         /* the last file id we used */
+    struct in_addr reached_by[16]; /* addresses that have connected to us */
+    int n_reached_by;
 };
 
 /* Set by SIGINT/SIGTERM. The handler does nothing else: the loop sees the
@@ -176,24 +180,21 @@ static void close_peer(struct app *a, struct peer *p)
 static void mark_refused(struct app *a, const struct peer *p)
 {
     struct heard *h = p->id != 0 ? discovery_find(&a->disc, p->id) : NULL;
-    struct sockaddr_in sa;
-    socklen_t sl = sizeof sa;
 
-    if (h != NULL) {
+    /* If it connected to us we may not know its id, but then we will not
+     * "connect anyway" to it either: see reached_from(). */
+    if (h != NULL)
         h->refused = 1;
-        return;
-    }
-    /* It connected to us and we never learnt its id. Do not "connect
-     * anyway" to the instances at its address that should have connected
-     * to us: it was one of them, and it would only be refused again. */
-    if (getpeername(p->fd, (struct sockaddr *)&sa, &sl) != 0)
-        return;
-    for (int i = 0; i < HEARD_MAX; i++) {
-        h = &a->disc.heard[i];
-        if (h->used && h->id < a->my_id && h->ip.s_addr == sa.sin_addr.s_addr &&
-            peers_find_id(&a->peers, h->id) == NULL)
-            h->refused = 1;
-    }
+}
+
+/* 1 if some connection from this address has come in: chats there can
+ * reach us, so they do not need the "connect anyway" rule. */
+static int reached_from(const struct app *a, struct in_addr ip)
+{
+    for (int i = 0; i < a->n_reached_by; i++)
+        if (a->reached_by[i].s_addr == ip.s_addr)
+            return 1;
+    return 0;
 }
 
 /* Takes ownership of fd: adds it to the table and sends our HELLO.
@@ -215,10 +216,14 @@ static void add_connection(struct app *a, int fd, uint32_t id, int outgoing)
 
 static void on_accept(struct app *a)
 {
-    int fd = accept(a->listen_fd, NULL, NULL);
+    struct sockaddr_in sa;
+    socklen_t sl = sizeof sa;
+    int fd = accept(a->listen_fd, (struct sockaddr *)&sa, &sl);
 
     if (fd < 0)
         return;                    /* e.g. EINTR or the client gave up */
+    if (!reached_from(a, sa.sin_addr) && a->n_reached_by < 16)
+        a->reached_by[a->n_reached_by++] = sa.sin_addr;
     add_connection(a, fd, 0, 0);   /* id 0: its HELLO will tell us who it is */
 }
 
@@ -240,8 +245,9 @@ static void on_beacon(struct app *a)
         return;                    /* already connected to this instance */
     if (h->refused)
         return;                    /* different key: trying again cannot help */
-    if (a->my_id > h->id && now - h->first_heard_ms < FALLBACK_AFTER_MS)
-        return;                    /* it has the lower id: give it time to connect */
+    if (a->my_id > h->id &&
+        (now - h->first_heard_ms < FALLBACK_AFTER_MS || reached_from(a, h->ip)))
+        return;                    /* it has the lower id: it connects to us */
     if (now < h->next_try_ms)
         return;                    /* failed recently: do not freeze the loop again */
 
