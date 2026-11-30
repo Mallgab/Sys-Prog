@@ -8,6 +8,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "crypto.h"
 #include "frame.h"
 #include "net.h"
 
@@ -120,20 +121,80 @@ fail:
     return -1;
 }
 
+/* The key from --key, or none with --plain. Owner: net.c; wiped by
+ * net_set_key(NULL) at shutdown. */
+static uint8_t g_key[CRYPTO_KEY_LEN];
+static int g_have_key = 0;
+
+void net_set_key(const uint8_t *key)
+{
+    if (key != NULL) {
+        memcpy(g_key, key, sizeof g_key);
+        g_have_key = 1;
+    } else {
+        chat_wipe(g_key, sizeof g_key);
+        g_have_key = 0;
+    }
+}
+
 /* Header + payload are built here first so a frame costs one write().
  * Owner: net.c (static storage; one thread, so one buffer is enough). */
 static uint8_t g_out[FRAME_HEADER_LEN + FRAME_MAX_PAYLOAD];
 
 int frame_send(int fd, uint8_t type, const uint8_t *payload, uint32_t len)
 {
-    size_t total = FRAME_HEADER_LEN + (size_t)len;
+    size_t wire_len = (size_t)len + (g_have_key ? CRYPTO_OVERHEAD : 0);
+    size_t total = FRAME_HEADER_LEN + wire_len;
 
-    if (len > FRAME_MAX_PAYLOAD)
+    if (wire_len > FRAME_MAX_PAYLOAD)
         return -1;                       /* never send what we would refuse */
-    frame_header_encode(g_out, type, len);
-    if (len > 0)
+    frame_header_encode(g_out, type, (uint32_t)wire_len);
+    if (g_have_key) {
+        /* The header is the associated data: authenticated, not encrypted. */
+        if (chat_seal(g_key, g_out, FRAME_HEADER_LEN, payload, len,
+                      g_out + FRAME_HEADER_LEN) != 0)
+            return -1;
+    } else if (len > 0) {
         memcpy(g_out + FRAME_HEADER_LEN, payload, len);
+    }
     return write_all(fd, g_out, total) == (ssize_t)total ? 0 : -1;
+}
+
+/* Opens a sealed payload. Takes ownership of wire (always freed here).
+ * On success *payload is the malloc'd plaintext (owned by the caller, NULL
+ * when it is empty) and *len its length. */
+static int open_payload(const uint8_t hdr[FRAME_HEADER_LEN], uint8_t *wire,
+                        uint8_t **payload, uint32_t *len, int *why)
+{
+    uint32_t plain_len;
+    uint8_t empty[1];                    /* target for an empty plaintext */
+    uint8_t *plain;
+
+    if (*len < CRYPTO_OVERHEAD) {        /* no room for nonce + MAC */
+        free(wire);
+        *len = 0;
+        *why = FRAME_BAD_MAC;
+        return RECV_BAD;
+    }
+    plain_len = *len - CRYPTO_OVERHEAD;
+    plain = plain_len > 0 ? malloc(plain_len) : NULL;
+    if (plain_len > 0 && plain == NULL) {
+        free(wire);
+        *len = 0;
+        return RECV_ERROR;
+    }
+    if (chat_open(g_key, hdr, FRAME_HEADER_LEN, wire, *len,
+                  plain != NULL ? plain : empty) != 0) {
+        free(plain);
+        free(wire);
+        *len = 0;
+        *why = FRAME_BAD_MAC;
+        return RECV_BAD;
+    }
+    free(wire);
+    *payload = plain;                    /* ownership moves to the caller */
+    *len = plain_len;
+    return RECV_OK;
 }
 
 int frame_recv(int fd, uint8_t *type, uint8_t **payload, uint32_t *len, int *why)
@@ -160,10 +221,12 @@ int frame_recv(int fd, uint8_t *type, uint8_t **payload, uint32_t *len, int *why
         *len = 0;
         return RECV_BAD;
     }
-    if (*len == 0)
-        return RECV_OK;
+    if (*len == 0)                      /* encrypted frames are never empty */
+        return g_have_key ? open_payload(hdr, NULL, payload, len, why) : RECV_OK;
 
-    /* 3. The payload, into a buffer the caller will own. At most 64 KiB. */
+    /* 3. The payload, into a buffer the caller will own. At most 64 KiB.
+     * It is read in full even if it will be refused, so the stream stays
+     * in step and close() does not reset the connection under the peer. */
     buf = malloc(*len);
     if (buf == NULL)
         return RECV_ERROR;
@@ -173,6 +236,8 @@ int frame_recv(int fd, uint8_t *type, uint8_t **payload, uint32_t *len, int *why
         *len = 0;
         return r < 0 ? RECV_ERROR : RECV_CLOSED;
     }
+    if (g_have_key)
+        return open_payload(hdr, buf, payload, len, why);   /* takes buf */
     *payload = buf;                     /* ownership moves to the caller */
     return RECV_OK;
 }

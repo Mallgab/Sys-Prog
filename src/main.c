@@ -1,6 +1,6 @@
 /* main.c -- command line and the one poll() loop.
  *
- *   ./chat --nick NAME [--port P]
+ *   ./chat --nick NAME [--port P] [--key PASSPHRASE] [--plain]
  *
  * One process, one thread. Every loop pass:
  *   1. send our beacon if 2 s have passed; drop instances silent for 10 s
@@ -11,7 +11,9 @@
  *
  * Connect rule: when we hear a beacon from an instance we have no connection
  * to, we connect only if OUR instance id is LOWER. So every pair of chats
- * gets exactly one TCP connection, and N chats form a full mesh. */
+ * gets exactly one TCP connection, and N chats form a full mesh.
+ *
+ * Every frame payload is encrypted (crypto.h) unless --plain is given. */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <poll.h>
@@ -23,6 +25,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "crypto.h"
 #include "discovery.h"
 #include "frame.h"
 #include "net.h"
@@ -69,19 +72,35 @@ static long now_ms(void)
 
 static void usage(void)
 {
-    fprintf(stderr, "usage: chat --nick NAME [--port P]\n"
-                    "  --nick NAME  1-31 characters, shown to the others\n"
-                    "  --port P     TCP port to listen on (default 0 = any free port)\n");
+    fprintf(stderr, "usage: chat --nick NAME [--port P] [--key PASSPHRASE] [--plain]\n"
+                    "  --nick NAME        1-31 characters, shown to the others\n"
+                    "  --port P           TCP port to listen on (default 0 = any free port)\n"
+                    "  --key PASSPHRASE   encrypt with this passphrase (default: \"%s\")\n"
+                    "  --plain            no encryption: anyone on the network can read\n",
+            CRYPTO_DEFAULT_PASSPHRASE);
 }
 
+/* The command line. Strings point into argv. */
+struct options {
+    const char *nick;
+    uint16_t port;
+    const char *key;               /* NULL = the default passphrase */
+    int plain;
+};
+
 /* Returns 0, or -1 for a bad command line. */
-static int parse_args(int argc, char **argv, const char **nick, uint16_t *port)
+static int parse_args(int argc, char **argv, struct options *o)
 {
-    *nick = NULL;
-    *port = 0;
+    memset(o, 0, sizeof *o);
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--nick") == 0 && i + 1 < argc) {
-            *nick = argv[++i];
+            o->nick = argv[++i];
+        } else if (strcmp(argv[i], "--key") == 0 && i + 1 < argc) {
+            o->key = argv[++i];
+            if (o->key[0] == '\0')
+                return -1;
+        } else if (strcmp(argv[i], "--plain") == 0) {
+            o->plain = 1;
         } else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) {
             char *end;
             long v;
@@ -89,13 +108,15 @@ static int parse_args(int argc, char **argv, const char **nick, uint16_t *port)
             v = strtol(argv[++i], &end, 10);
             if (errno != 0 || *end != '\0' || end == argv[i] || v < 0 || v > 65535)
                 return -1;
-            *port = (uint16_t)v;
+            o->port = (uint16_t)v;
         } else {
             return -1;
         }
     }
-    if (*nick == NULL || !nick_valid(*nick, strlen(*nick)))
+    if (o->nick == NULL || !nick_valid(o->nick, strlen(o->nick)))
         return -1;
+    if (o->plain && o->key != NULL)
+        return -1;                 /* a key and no encryption: contradiction */
     return 0;
 }
 
@@ -116,6 +137,17 @@ static void close_peer(struct app *a, struct peer *p)
     if (p->hello_done)
         ui_status("%s left", p->nick);
     peers_remove(&a->peers, p);
+}
+
+/* The peer refused our key (or we refused its). If we know its instance id
+ * (we connected to it), remember that, so we do not reconnect to it at
+ * every beacon: one "refused" line instead of one every 2 s. */
+static void mark_refused(struct app *a, const struct peer *p)
+{
+    struct heard *h = p->id != 0 ? discovery_find(&a->disc, p->id) : NULL;
+
+    if (h != NULL)
+        h->refused = 1;
 }
 
 /* Takes ownership of fd: adds it to the table and sends our HELLO. */
@@ -158,6 +190,8 @@ static void on_beacon(struct app *a)
         return;                    /* already connected to this instance */
     if (a->my_id > h->id)
         return;                    /* it has the lower id: it connects to us */
+    if (h->refused)
+        return;                    /* different key: trying again cannot help */
 
     fd = net_connect(h->ip, h->tcp_port, CONNECT_TIMEOUT_MS);
     if (fd < 0) {
@@ -188,7 +222,8 @@ static void on_hello(struct app *a, struct peer *p, const uint8_t *pl, uint32_t 
     struct peer *other;
 
     if (hello_decode(pl, len, &id, nick) != FRAME_OK) {
-        ui_status("refused a bad HELLO; closing that connection");
+        ui_status("refused a bad HELLO (only one side uses --plain?); closing that connection");
+        mark_refused(a, p);
         close_peer(a, p);
         return;
     }
@@ -225,6 +260,8 @@ static void on_peer(struct app *a, int fd)
     if (r == RECV_BAD) {
         ui_status("refused a frame from %s: %s; closing that connection",
                   p->hello_done ? p->nick : "a new connection", frame_result_str(why));
+        if (why == FRAME_BAD_MAC)
+            mark_refused(a, p);
         close_peer(a, p);
         return;
     }
@@ -349,11 +386,25 @@ static void install_signals(void)
 int main(int argc, char **argv)
 {
     static struct app a;           /* zeroed; about 4 KiB + tables */
+    struct options opt;
     uint16_t port;
+    const char *mode;
 
-    if (parse_args(argc, argv, &a.nick, &port) != 0) {
+    if (parse_args(argc, argv, &opt) != 0) {
         usage();
         return 2;
+    }
+    a.nick = opt.nick;
+    port = opt.port;
+    if (opt.plain) {
+        mode = "PLAIN TEXT (--plain): anyone on the network can read";
+    } else {
+        uint8_t key[CRYPTO_KEY_LEN];   /* wiped as soon as net.c has its copy */
+        chat_key_from_passphrase(key, opt.key != NULL ? opt.key : CRYPTO_DEFAULT_PASSPHRASE);
+        net_set_key(key);
+        chat_wipe(key, sizeof key);
+        mode = opt.key != NULL ? "encrypted (XChaCha20-Poly1305, your --key)"
+                               : "encrypted (XChaCha20-Poly1305, DEFAULT key: use --key)";
     }
     setvbuf(stdout, NULL, _IOLBF, 0);   /* each line appears at once, also in a pipe */
     install_signals();
@@ -376,6 +427,7 @@ int main(int argc, char **argv)
     a.in.open = 1;
     ui_status("you are %s (id %08x), TCP port %u; looking for peers (UDP %d)",
               a.nick, (unsigned)a.my_id, (unsigned)port, DISC_PORT);
+    ui_status("%s", mode);
 
     while (!g_stop) {
         struct pollfd fds[3 + PEERS_MAX];
@@ -431,6 +483,7 @@ int main(int argc, char **argv)
     }
     discovery_close(&a.disc);
     close(a.listen_fd);
+    net_set_key(NULL);             /* wipes the key */
     ui_status("bye");
     return 0;
 }

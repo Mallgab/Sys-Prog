@@ -36,7 +36,8 @@ enum frame_result {
     FRAME_BAD_MAGIC   = -1,
     FRAME_BAD_VERSION = -2,
     FRAME_TOO_LONG    = -3,   /* payload_len > FRAME_MAX_PAYLOAD */
-    FRAME_BAD_PAYLOAD = -4    /* the payload does not match its type */
+    FRAME_BAD_PAYLOAD = -4,   /* the payload does not match its type */
+    FRAME_BAD_MAC     = -5    /* decryption failed: wrong key, or changed bytes */
 };
 
 #define HELLO_MAX_LEN   (4 + 1 + NICK_MAX)

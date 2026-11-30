@@ -3,6 +3,7 @@
 *.o
 *.dSYM/
 tests/unit_tests
+tests/crypto_tests
 
 # Files received by /file
 downloads/

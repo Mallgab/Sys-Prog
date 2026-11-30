@@ -89,6 +89,7 @@ const char *frame_result_str(int r)
     case FRAME_BAD_VERSION: return "bad version";
     case FRAME_TOO_LONG:    return "payload too long";
     case FRAME_BAD_PAYLOAD: return "bad payload";
+    case FRAME_BAD_MAC:     return "authentication failed (wrong --key, or only one side uses --plain)";
     default:                return "unknown error";
     }
 }

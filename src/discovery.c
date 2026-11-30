@@ -5,10 +5,10 @@
 #include <net/if.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/random.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include "crypto.h"
 #include "discovery.h"
 
 int discovery_random_id(uint32_t *id)
@@ -16,13 +16,8 @@ int discovery_random_id(uint32_t *id)
     uint8_t b[4];
 
     do {
-#if defined(__linux__)
-        if (getrandom(b, sizeof b, 0) != (ssize_t)sizeof b)
+        if (chat_random(b, sizeof b) != 0)
             return -1;
-#else
-        if (getentropy(b, sizeof b) != 0)   /* macOS has no getrandom() */
-            return -1;
-#endif
         *id = get_be32(b);
     } while (*id == 0);                      /* 0 means "not known yet" */
     return 0;
@@ -101,7 +96,7 @@ void discovery_send_if_due(struct discovery *d, long now_ms)
     freeifaddrs(list);
 }
 
-static struct heard *find_heard(struct discovery *d, uint32_t id)
+struct heard *discovery_find(struct discovery *d, uint32_t id)
 {
     for (int i = 0; i < HEARD_MAX; i++)
         if (d->heard[i].used && d->heard[i].id == id)
@@ -129,7 +124,7 @@ struct heard *discovery_receive(struct discovery *d, long now_ms, int *is_new)
     if (id == d->my_id)
         return NULL;                     /* our own beacon came back */
 
-    h = find_heard(d, id);
+    h = discovery_find(d, id);
     if (h == NULL) {
         for (int i = 0; i < HEARD_MAX && h == NULL; i++)
             if (!d->heard[i].used)
@@ -139,6 +134,7 @@ struct heard *discovery_receive(struct discovery *d, long now_ms, int *is_new)
         h->used = 1;
         h->id = id;
         h->ip = from.sin_addr;           /* first address heard: connect here */
+        h->refused = 0;
         *is_new = 1;
     }
     memcpy(h->nick, nick, sizeof nick);

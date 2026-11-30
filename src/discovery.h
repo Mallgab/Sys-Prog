@@ -23,6 +23,7 @@ struct heard {
     struct in_addr ip;              /* where its beacon came from */
     uint16_t tcp_port;              /* the port it listens on */
     long last_heard_ms;
+    int refused;                    /* it refused our key: do not reconnect */
 };
 
 struct discovery {
@@ -34,7 +35,7 @@ struct discovery {
     struct heard heard[HEARD_MAX];  /* fixed table, no allocation */
 };
 
-/* 4 random bytes for the instance id (getrandom on Linux). Never 0.
+/* 4 random bytes for the instance id (chat_random). Never 0.
  * Returns 0 or -1. */
 int discovery_random_id(uint32_t *id);
 
@@ -49,6 +50,9 @@ void discovery_send_if_due(struct discovery *d, long now_ms);
  * refreshed, or NULL if the datagram was ours or malformed. *is_new is set
  * when this instance was not in the table before. */
 struct heard *discovery_receive(struct discovery *d, long now_ms, int *is_new);
+
+/* The entry for instance id, or NULL. */
+struct heard *discovery_find(struct discovery *d, uint32_t id);
 
 /* Removes every entry not heard for HEARD_TIMEOUT_MS and writes their ids to
  * gone[] (at most max). Returns how many were removed. */
