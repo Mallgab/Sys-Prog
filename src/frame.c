@@ -29,6 +29,20 @@ enum {
     MSG_TEXT      = 8    /* the rest of the payload */
 };
 
+/* FILE_BEGIN, FILE_DATA and FILE_END payloads. */
+enum {
+    FB_ID       = 0,     /* 4 */
+    FB_SIZE     = 4,     /* 8, big endian */
+    FB_NAME_LEN = 12,    /* 1 */
+    FB_NAME     = 13,    /* name_len bytes */
+
+    FD_ID       = 0,     /* 4 */
+    FD_DATA     = 4,     /* the rest: 1 .. FILE_CHUNK_MAX bytes */
+
+    FE_ID       = 0,     /* 4 */
+    FE_HASH     = 4      /* 32; payload ends at 36 */
+};
+
 /* UDP beacon. */
 enum {
     BC_MAGIC    = 0,     /* 4 */
@@ -179,6 +193,86 @@ int msg_decode(const uint8_t *p, uint32_t len, uint64_t *timestamp,
     *timestamp = get_be64(p + MSG_TIMESTAMP);
     *text = (const char *)p + MSG_TEXT;
     *text_len = len - MSG_TEXT;
+    return FRAME_OK;
+}
+
+/* ---------- file transfer ---------- */
+
+int file_name_valid(const char *name, size_t len)
+{
+    if (len == 0 || len > FILE_NAME_MAX)
+        return 0;
+    if (len == 1 && name[0] == '.')
+        return 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)name[i];
+        if (c < 0x20 || c == 0x7f || c == '/' || c == '\\')
+            return 0;                  /* also catches an embedded 0 byte */
+        if (c == '.' && i + 1 < len && name[i + 1] == '.')
+            return 0;                  /* "..": no way out of downloads/ */
+    }
+    return 1;
+}
+
+size_t file_begin_encode(uint8_t *out, uint32_t file_id, uint64_t size, const char *name)
+{
+    size_t n = strlen(name);
+
+    put_be32(out + FB_ID, file_id);
+    put_be64(out + FB_SIZE, size);
+    out[FB_NAME_LEN] = (uint8_t)n;
+    memcpy(out + FB_NAME, name, n);
+    return FB_NAME + n;
+}
+
+int file_begin_decode(const uint8_t *p, uint32_t len, uint32_t *file_id,
+                      uint64_t *size, char name[FILE_NAME_MAX + 1])
+{
+    size_t n;
+
+    if (len < FB_NAME)
+        return FRAME_BAD_PAYLOAD;
+    n = p[FB_NAME_LEN];
+    if (len != FB_NAME + n || !file_name_valid((const char *)p + FB_NAME, n))
+        return FRAME_BAD_PAYLOAD;
+    *file_id = get_be32(p + FB_ID);
+    *size = get_be64(p + FB_SIZE);
+    memcpy(name, p + FB_NAME, n);
+    name[n] = '\0';
+    return FRAME_OK;
+}
+
+size_t file_data_encode_head(uint8_t *out, uint32_t file_id)
+{
+    put_be32(out + FD_ID, file_id);
+    return FD_DATA;
+}
+
+int file_data_decode(const uint8_t *p, uint32_t len, uint32_t *file_id,
+                     const uint8_t **data, size_t *n)
+{
+    if (len <= FD_DATA || len - FD_DATA > FILE_CHUNK_MAX)
+        return FRAME_BAD_PAYLOAD;      /* empty or bigger than one chunk */
+    *file_id = get_be32(p + FD_ID);
+    *data = p + FD_DATA;
+    *n = len - FD_DATA;
+    return FRAME_OK;
+}
+
+size_t file_end_encode(uint8_t *out, uint32_t file_id, const uint8_t hash[FILE_HASH_LEN])
+{
+    put_be32(out + FE_ID, file_id);
+    memcpy(out + FE_HASH, hash, FILE_HASH_LEN);
+    return FILE_END_LEN;
+}
+
+int file_end_decode(const uint8_t *p, uint32_t len, uint32_t *file_id,
+                    uint8_t hash[FILE_HASH_LEN])
+{
+    if (len != FILE_END_LEN)
+        return FRAME_BAD_PAYLOAD;
+    *file_id = get_be32(p + FE_ID);
+    memcpy(hash, p + FE_HASH, FILE_HASH_LEN);
     return FRAME_OK;
 }
 

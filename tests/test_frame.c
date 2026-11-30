@@ -132,6 +132,61 @@ static void test_beacon(void)
     CHECK(beacon_decode(b, n, &port, &id, nick) == FRAME_BAD_MAGIC, "wrong magic is dropped");
 }
 
+static void test_file_names(void)
+{
+    CHECK(file_name_valid("photo.png", 9), "plain name is allowed");
+    CHECK(file_name_valid(".bashrc", 7), "a hidden name is allowed (it stays in downloads/)");
+    CHECK(!file_name_valid("", 0), "empty name is refused");
+    CHECK(!file_name_valid(".", 1), "\".\" is refused");
+    CHECK(!file_name_valid("..", 2), "\"..\" is refused");
+    CHECK(!file_name_valid("a..b", 4), "a name containing \"..\" is refused");
+    CHECK(!file_name_valid("../etc/passwd", 13), "a path going up is refused");
+    CHECK(!file_name_valid("/etc/passwd", 11), "an absolute path is refused");
+    CHECK(!file_name_valid("dir/x", 5), "a name with '/' is refused");
+    CHECK(!file_name_valid("a\\b", 3), "a name with a backslash is refused");
+    CHECK(!file_name_valid("a\nb", 3), "a name with a newline is refused");
+    CHECK(!file_name_valid("a\0b", 3), "a name with a 0 byte is refused");
+}
+
+static void test_file_frames(void)
+{
+    uint8_t buf[FILE_BEGIN_MAX_LEN + 8], hash[FILE_HASH_LEN], back[FILE_HASH_LEN];
+    char name[FILE_NAME_MAX + 1];
+    uint64_t size;
+    uint32_t id;
+    const uint8_t *data;
+    size_t n, len;
+
+    len = file_begin_encode(buf, 7, 5242880ull, "x.png");
+    CHECK(len == 13 + 5, "FILE_BEGIN length is 13 + name");
+    CHECK(file_begin_decode(buf, (uint32_t)len, &id, &size, name) == FRAME_OK &&
+          id == 7 && size == 5242880ull && strcmp(name, "x.png") == 0, "FILE_BEGIN round trip");
+    CHECK(file_begin_decode(buf, (uint32_t)len - 1, &id, &size, name) == FRAME_BAD_PAYLOAD,
+          "FILE_BEGIN with a wrong name_len is refused");
+    len = file_begin_encode(buf, 7, 1, "ok");
+    memcpy(buf + 13, "..", 2);                 /* a hostile sender */
+    CHECK(file_begin_decode(buf, (uint32_t)len, &id, &size, name) == FRAME_BAD_PAYLOAD,
+          "FILE_BEGIN with name \"..\" is refused");
+
+    CHECK(file_data_encode_head(buf, 9) == FILE_DATA_HEAD_LEN, "FILE_DATA head is 4 bytes");
+    memcpy(buf + 4, "abc", 3);
+    CHECK(file_data_decode(buf, 7, &id, &data, &n) == FRAME_OK && id == 9 && n == 3 &&
+          memcmp(data, "abc", 3) == 0, "FILE_DATA round trip");
+    CHECK(file_data_decode(buf, 4, &id, &data, &n) == FRAME_BAD_PAYLOAD, "empty FILE_DATA is refused");
+    CHECK(file_data_decode(buf, 4 + FILE_CHUNK_MAX, &id, &data, &n) == FRAME_OK,
+          "FILE_DATA of exactly 32 KiB is allowed");
+    CHECK(file_data_decode(buf, 4 + FILE_CHUNK_MAX + 1, &id, &data, &n) == FRAME_BAD_PAYLOAD,
+          "FILE_DATA over 32 KiB is refused");
+
+    for (int i = 0; i < FILE_HASH_LEN; i++)
+        hash[i] = (uint8_t)i;
+    len = file_end_encode(buf, 11, hash);
+    CHECK(len == FILE_END_LEN && file_end_decode(buf, (uint32_t)len, &id, back) == FRAME_OK &&
+          id == 11 && memcmp(hash, back, sizeof hash) == 0, "FILE_END round trip");
+    CHECK(file_end_decode(buf, (uint32_t)len - 1, &id, back) == FRAME_BAD_PAYLOAD,
+          "FILE_END of the wrong length is refused");
+}
+
 int main(void)
 {
     test_big_endian();
@@ -139,6 +194,8 @@ int main(void)
     test_hello();
     test_msg();
     test_beacon();
+    test_file_names();
+    test_file_frames();
     printf("unit tests: %d failure(s)\n", failures);
     return failures;
 }

@@ -7,7 +7,12 @@
  * TCP frame:  magic "CHAT" (4) | version (1) | type (1) | reserved (2)
  *             | payload_len (4, big endian) | payload (payload_len bytes)
  * UDP beacon: magic "CHAT" (4) | version (1) | type = beacon (1)
- *             | tcp_port (2) | instance_id (4) | nick_len (1) | nick */
+ *             | tcp_port (2) | instance_id (4) | nick_len (1) | nick
+ *
+ * File transfer payloads (file_id is chosen by the sender, per connection):
+ *   FILE_BEGIN: file_id (4) | size (8) | name_len (1) | name
+ *   FILE_DATA:  file_id (4) | data (1 .. 32 KiB)
+ *   FILE_END:   file_id (4) | BLAKE2b-256 hash of the whole file (32) */
 #ifndef FRAME_H
 #define FRAME_H
 
@@ -23,9 +28,9 @@
 enum frame_type {
     FT_HELLO      = 0x01,   /* instance_id + nick */
     FT_MSG        = 0x02,   /* 8-byte timestamp + text */
-    FT_FILE_BEGIN = 0x03,   /* phase 4 */
-    FT_FILE_DATA  = 0x04,   /* phase 4 */
-    FT_FILE_END   = 0x05,   /* phase 4 */
+    FT_FILE_BEGIN = 0x03,   /* file_id + size + name */
+    FT_FILE_DATA  = 0x04,   /* file_id + one chunk */
+    FT_FILE_END   = 0x05,   /* file_id + hash */
     FT_BYE        = 0x06,   /* empty */
     FT_BEACON     = 0x10    /* UDP only, never inside a TCP frame */
 };
@@ -44,6 +49,13 @@ enum frame_result {
 #define MSG_HEAD_LEN    8
 #define MSG_TEXT_MAX    (FRAME_MAX_PAYLOAD - MSG_HEAD_LEN)
 #define BEACON_MAX_LEN  (13 + NICK_MAX)
+
+#define FILE_NAME_MAX       255         /* bytes, without the terminating 0 */
+#define FILE_CHUNK_MAX      32768u      /* 32 KiB of file data per FILE_DATA */
+#define FILE_HASH_LEN       32
+#define FILE_BEGIN_MAX_LEN  (13 + FILE_NAME_MAX)
+#define FILE_DATA_HEAD_LEN  4           /* the data follows the file_id */
+#define FILE_END_LEN        (4 + FILE_HASH_LEN)
 
 /* Big-endian helpers: explicit shifts, so the code works on any CPU. */
 void     put_be16(uint8_t *p, uint16_t v);
@@ -80,6 +92,29 @@ size_t msg_encode(uint8_t *out, uint64_t timestamp, const char *text,
 /* *text points INTO p (borrowed, not 0-terminated). */
 int    msg_decode(const uint8_t *p, uint32_t len, uint64_t *timestamp,
                   const char **text, size_t *text_len);
+
+/* A received file name is safe to put under downloads/: 1..FILE_NAME_MAX
+ * bytes, no '/' or '\\', no "..", no control characters, not ".". */
+int file_name_valid(const char *name, size_t len);
+
+/* out must have room for FILE_BEGIN_MAX_LEN bytes; name must be valid.
+ * Returns the payload length. */
+size_t file_begin_encode(uint8_t *out, uint32_t file_id, uint64_t size, const char *name);
+/* name receives a 0-terminated copy; an unsafe name is FRAME_BAD_PAYLOAD. */
+int    file_begin_decode(const uint8_t *p, uint32_t len, uint32_t *file_id,
+                         uint64_t *size, char name[FILE_NAME_MAX + 1]);
+
+/* Writes the file_id; the caller puts the chunk right after it, at
+ * out + FILE_DATA_HEAD_LEN. Returns FILE_DATA_HEAD_LEN. */
+size_t file_data_encode_head(uint8_t *out, uint32_t file_id);
+/* *data points INTO p (borrowed); 1 <= *n <= FILE_CHUNK_MAX. */
+int    file_data_decode(const uint8_t *p, uint32_t len, uint32_t *file_id,
+                        const uint8_t **data, size_t *n);
+
+/* Returns FILE_END_LEN. */
+size_t file_end_encode(uint8_t *out, uint32_t file_id, const uint8_t hash[FILE_HASH_LEN]);
+int    file_end_decode(const uint8_t *p, uint32_t len, uint32_t *file_id,
+                       uint8_t hash[FILE_HASH_LEN]);
 
 /* ---- UDP beacon ---- */
 /* out must have room for BEACON_MAX_LEN bytes. Returns the beacon length. */
