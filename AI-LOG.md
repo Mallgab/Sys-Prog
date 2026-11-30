@@ -136,4 +136,25 @@ What the AI did:
   and closed in 0.05 s for all three while a real peer kept chatting; an unknown type is ignored.
 
 What I did:
-- TODO: run `make && make test` in the Kali VM (the target OS) and note the result here.
+- Ran `make && make test` in the Kali VM: zero warnings, unit tests 0 failures, smoke 10/10.
+- Started `alice` and `bob` in two Kali terminals: both found each other at 127.0.0.1,
+  joined, and each message arrived once on the other side.
+
+### Phase 2: group chat (30.11.2026)
+
+What the AI did:
+- The full mesh already came from Phase 1: every pair applies the lower-id connect rule,
+  so N chats get N(N-1)/2 connections, and the HELLO id check closes any duplicate.
+- Wrote `tests/group.sh` (now part of `make test`): three chats, each must see 2 joins and
+  both other messages exactly once; `/peers` lists both; `kill -9 c` and SIGINT to `b`
+  (the same signal as Ctrl-C) each give exactly one "left" line, also after the 10 s
+  beacon timeout has passed; `b` still exits 0 with "* bye".
+- Its first run failed: `kill` hit a bash subshell, not the chat, because a shell function
+  in a pipeline runs in a forked subshell. Fixed by calling perl directly, so `$!` is the
+  chat's pid. Then 18/18, also with ASan/UBSan, with no sanitizer reports.
+- During that run my Kali `alice` was still running and joined the Mac chats over the
+  hotspot, an early sign that two machines work.
+
+What I did:
+- TODO: in Kali, run three chats in three terminals, check `ss -tnp | grep chat` shows
+  3 connections (6 lines), then `kill -9` one and Ctrl-C another and watch the "left" lines.
