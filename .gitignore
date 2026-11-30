@@ -1,17 +1,18 @@
-# Compiled programs: never commit them. "fresh clone -> make" must build them.
-week12/chat
-week12/framedump
-week12/bench/beacon_rtt
+# Compiled program and objects: never commit them ("git clone -> make" builds them).
+/chat
 *.o
 *.dSYM/
+tests/unit_tests
 
-# Logs and captures produced by make test / acceptance.sh
+# Files received by /file
+downloads/
+
+# Test output and captures
+tests/out/
 *.log
-week12/tests/out/
-week12/bench/out/
-wire.bin
+*.pcap
 
-# Throwaway experiment programs
+# Throwaway experiments
 scratch/
 
 # OS noise
