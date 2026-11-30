@@ -179,5 +179,10 @@ What the AI did:
   has no encryption) kept connecting to the Mac test chats.
 
 What I did:
-- TODO: tcpdump proof in Kali: the secret word is visible with `--plain`, and not without it.
+- In Kali: `make && make test` passed (group 18/18, crypto 14/14).
+- tcpdump proof in Kali: with `--plain` the capture shows `CHAT...` then `pineapple` in the
+  clear; without it the same message is a 69-byte TCP payload (12 header + 24 nonce + 16 MAC
+  + 8 timestamp + 9 text), `payload_len` reads 0x39 = 57, and the rest is random bytes.
+- Learned: tcpdump block-buffers into a pipe, so `| grep` showed nothing until I added `-l`
+  (and `grep --line-buffered`).
 - Stopped the old Kali chats; then `crypto.sh` passed 14/14 and the whole `make test` passed.
