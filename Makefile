@@ -1,7 +1,7 @@
 # Makefile -- builds ./chat from src/.
 #   make         build ./chat (zero warnings expected)
 #   make debug   rebuild with AddressSanitizer + UndefinedBehaviorSanitizer
-#   make test    unit tests for the wire formats, then tests/smoke.sh
+#   make test    unit tests, then tests/smoke.sh (2 chats), tests/group.sh (3 chats)
 #   make clean   remove everything make built
 #
 # Needs only a C compiler and make (Ubuntu: build-essential). No libraries.
@@ -38,6 +38,7 @@ debug:
 test: chat tests/unit_tests
 	./tests/unit_tests
 	bash tests/smoke.sh
+	bash tests/group.sh
 
 clean:
 	rm -f chat $(OBJS) tests/unit_tests
