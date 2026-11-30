@@ -208,3 +208,31 @@ What I did:
 - In Kali, sent `note.txt` (16 bytes), `photo.bin` (5 000 000 random bytes) and `empty.txt`
   (0 bytes) from alice to bob, with bob in another folder (`~/peer2`): all three printed
   "hash OK", and `sha256sum` matched for each pair (the empty file is `e3b0c442...`).
+
+### Phase 5: two machines (30.11.2026)
+
+What the AI did:
+- Wrote `TWO-MACHINES.md`: the same commit on both (`git log -1 --oneline`), the same
+  subnet (`ip -brief address`, ping), firewalls (ufw: UDP 47474 and a fixed `--port`),
+  Wi-Fi client isolation (use a phone hotspot), WSL2 mirrored networking (not tested
+  here), bridged VMs, and the test steps. No code changes were needed: discovery already
+  sends to every interface's broadcast address and connects to the beacon's source.
+- Pointed out that a bridged VM on the same Mac is one physical computer.
+- My second machine turned out to be a Chromebook: Debian runs at `100.115.92.x` behind
+  ChromeOS's NAT. Its beacons arrived, but every TCP connection to it timed out (tested
+  from the Mac with `nc`, also with ChromeOS port forwarding for TCP 5000). It only
+  worked when its chat happened to get the lower id, because then it connected out.
+- So the AI added a "connect anyway" rule: if a peer is heard for 6 s and still has
+  no connection, the higher id connects too. If both connect at once, both sides keep
+  the connection the lower id started (the same one on both sides). A failed connect
+  is reported once and retried every 10 s instead of at every beacon (each try can
+  freeze the loop for up to 1 s). `tests/fallback.sh` checks it with fake peers in
+  Python: 6/6, also under ASan/UBSan.
+- Added a Chromebook section to `TWO-MACHINES.md`.
+
+What I did:
+- Installed `build-essential` on the Chromebook's Debian, found it fell off the hotspot
+  once (asleep / another Wi-Fi), and got it joining Kali.
+- TODO: after the fix, run the two-machine test with the Chromebook several times
+  (restart both chats, so either side gets the lower id): same commit, /peers showing
+  the other IP, messages, a file with matching sha256, leaving.
