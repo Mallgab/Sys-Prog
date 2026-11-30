@@ -22,6 +22,7 @@ struct peer {
     uint32_t id;                 /* instance id; 0 until we know it */
     char nick[NICK_MAX + 1];     /* "" until its HELLO arrives */
     int hello_done;              /* its HELLO arrived: it has "joined" */
+    int outgoing;                /* 1 = we connected to it, 0 = it connected to us */
     uint8_t *out;                /* bytes not sent yet; malloc'd, owned by the
                                     entry, freed by peers_remove */
     size_t out_len, out_cap;

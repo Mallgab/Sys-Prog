@@ -135,6 +135,9 @@ struct heard *discovery_receive(struct discovery *d, long now_ms, int *is_new)
         h->id = id;
         h->ip = from.sin_addr;           /* first address heard: connect here */
         h->refused = 0;
+        h->first_heard_ms = now_ms;
+        h->next_try_ms = 0;
+        h->connect_failed = 0;
         *is_new = 1;
     }
     memcpy(h->nick, nick, sizeof nick);

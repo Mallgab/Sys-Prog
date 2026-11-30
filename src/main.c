@@ -12,6 +12,11 @@
  * Connect rule: when we hear a beacon from an instance we have no connection
  * to, we connect only if OUR instance id is LOWER. So every pair of chats
  * gets exactly one TCP connection, and N chats form a full mesh.
+ * Exception: if 6 s after its first beacon the lower one still has not
+ * connected, the higher one connects anyway. That happens when the lower
+ * one cannot reach us (it sits behind NAT, e.g. Linux on a Chromebook or in
+ * WSL, or our firewall blocks it), but we can reach it. If both connect at
+ * once, both sides keep the connection the LOWER id started (on_hello).
  *
  * Every frame payload is encrypted (crypto.h) unless --plain is given.
  * Writes never block: frames wait in each peer's output buffer (peers.h),
@@ -36,6 +41,9 @@
 #include "ui.h"
 
 #define CONNECT_TIMEOUT_MS 1000
+#define FALLBACK_AFTER_MS  6000    /* higher id connects after this long */
+#define RETRY_AFTER_MS     10000   /* after a failed connect (each try can
+                                      freeze the loop for up to 1 s) */
 #define LINE_MAX_BYTES     4096    /* a longer typed line is sent in pieces */
 
 /* Bytes typed on stdin that do not end in '\n' yet. */
@@ -167,13 +175,29 @@ static void close_peer(struct app *a, struct peer *p)
 static void mark_refused(struct app *a, const struct peer *p)
 {
     struct heard *h = p->id != 0 ? discovery_find(&a->disc, p->id) : NULL;
+    struct sockaddr_in sa;
+    socklen_t sl = sizeof sa;
 
-    if (h != NULL)
+    if (h != NULL) {
         h->refused = 1;
+        return;
+    }
+    /* It connected to us and we never learnt its id. Do not "connect
+     * anyway" to the instances at its address that should have connected
+     * to us: it was one of them, and it would only be refused again. */
+    if (getpeername(p->fd, (struct sockaddr *)&sa, &sl) != 0)
+        return;
+    for (int i = 0; i < HEARD_MAX; i++) {
+        h = &a->disc.heard[i];
+        if (h->used && h->id < a->my_id && h->ip.s_addr == sa.sin_addr.s_addr &&
+            peers_find_id(&a->peers, h->id) == NULL)
+            h->refused = 1;
+    }
 }
 
-/* Takes ownership of fd: adds it to the table and sends our HELLO. */
-static void add_connection(struct app *a, int fd, uint32_t id)
+/* Takes ownership of fd: adds it to the table and sends our HELLO.
+ * outgoing: 1 if we connected, 0 if we accepted. */
+static void add_connection(struct app *a, int fd, uint32_t id, int outgoing)
 {
     struct peer *p = peers_add(&a->peers, fd, id);
 
@@ -182,6 +206,7 @@ static void add_connection(struct app *a, int fd, uint32_t id)
         close(fd);                 /* the table did not take it, so it is ours */
         return;
     }
+    p->outgoing = outgoing;
     if (send_hello(a, p) != 0)
         close_peer(a, p);
 }
@@ -192,14 +217,15 @@ static void on_accept(struct app *a)
 
     if (fd < 0)
         return;                    /* e.g. EINTR or the client gave up */
-    add_connection(a, fd, 0);      /* id 0: its HELLO will tell us who it is */
+    add_connection(a, fd, 0, 0);   /* id 0: its HELLO will tell us who it is */
 }
 
 /* The UDP socket is readable: one beacon. */
 static void on_beacon(struct app *a)
 {
     int is_new;
-    struct heard *h = discovery_receive(&a->disc, now_ms(), &is_new);
+    long now = now_ms();
+    struct heard *h = discovery_receive(&a->disc, now, &is_new);
     int fd;
 
     if (h == NULL)
@@ -210,18 +236,26 @@ static void on_beacon(struct app *a)
     /* The connect rule. */
     if (peers_find_id(&a->peers, h->id) != NULL)
         return;                    /* already connected to this instance */
-    if (a->my_id > h->id)
-        return;                    /* it has the lower id: it connects to us */
     if (h->refused)
         return;                    /* different key: trying again cannot help */
+    if (a->my_id > h->id && now - h->first_heard_ms < FALLBACK_AFTER_MS)
+        return;                    /* it has the lower id: give it time to connect */
+    if (now < h->next_try_ms)
+        return;                    /* failed recently: do not freeze the loop again */
 
     fd = net_connect(h->ip, h->tcp_port, CONNECT_TIMEOUT_MS);
     if (fd < 0) {
-        fprintf(stderr, "chat: connect to %s failed: %s (retrying at its next beacon)\n",
-                h->nick, strerror(errno));
+        if (!h->connect_failed)    /* say it once, not at every beacon */
+            fprintf(stderr, "chat: cannot connect to %s at %s:%u: %s (firewall or NAT on "
+                            "its side?); trying again every %d s, and it may connect to us\n",
+                    h->nick, inet_ntoa(h->ip), (unsigned)h->tcp_port, strerror(errno),
+                    RETRY_AFTER_MS / 1000);
+        h->connect_failed = 1;
+        h->next_try_ms = now + RETRY_AFTER_MS;
         return;
     }
-    add_connection(a, fd, h->id);
+    h->connect_failed = 0;
+    add_connection(a, fd, h->id, 1);
 }
 
 /* Instances not heard for 10 s are gone: close their connection. */
@@ -242,6 +276,7 @@ static void on_hello(struct app *a, struct peer *p, const uint8_t *pl, uint32_t 
     uint32_t id;
     char nick[NICK_MAX + 1];
     struct peer *other;
+    int joined_before = 0;
 
     if (hello_decode(pl, len, &id, nick) != FRAME_OK) {
         ui_status("refused a bad HELLO (only one side uses --plain?); closing that connection");
@@ -251,15 +286,34 @@ static void on_hello(struct app *a, struct peer *p, const uint8_t *pl, uint32_t 
     }
     if (p->hello_done)
         return;                    /* a second HELLO changes nothing */
-    other = peers_find_id(&a->peers, id);
-    if (id == a->my_id || (other != NULL && other != p)) {
-        close_peer(a, p);          /* ourselves, or a second connection to it */
+    if (id == a->my_id) {
+        close_peer(a, p);          /* we connected to ourselves */
         return;
+    }
+    other = NULL;                  /* another connection to the same instance? */
+    for (int i = 0; i < a->peers.count; i++)
+        if (&a->peers.list[i] != p && a->peers.list[i].id == id)
+            other = &a->peers.list[i];
+    if (other != NULL) {
+        /* Both sides connected at once. Keep the connection the LOWER id
+         * started: both sides compute the same answer, so both close the
+         * same one. p was started by the lower id if we started it and we
+         * are lower, or it started it and it is lower. */
+        int p_by_lower = p->outgoing ? (a->my_id < id) : (id < a->my_id);
+        int fd = p->fd;
+        if (!p_by_lower) {
+            peers_remove(&a->peers, p);    /* silently: other stays */
+            return;
+        }
+        joined_before = other->hello_done;
+        peers_remove(&a->peers, other);    /* silently: p takes over */
+        p = peers_find_fd(&a->peers, fd);  /* removing moved the entries */
     }
     p->id = id;
     memcpy(p->nick, nick, sizeof nick);
     p->hello_done = 1;
-    ui_status("%s joined", p->nick);
+    if (!joined_before)
+        ui_status("%s joined", p->nick);
 }
 
 /* FILE_BEGIN / FILE_DATA / FILE_END from p. Returns -1 only for a payload

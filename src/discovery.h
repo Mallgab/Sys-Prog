@@ -23,6 +23,9 @@ struct heard {
     struct in_addr ip;              /* where its beacon came from */
     uint16_t tcp_port;              /* the port it listens on */
     long last_heard_ms;
+    long first_heard_ms;            /* for the "connect anyway" rule (main.c) */
+    long next_try_ms;               /* no connect attempt before this */
+    int connect_failed;             /* the last attempt failed (reported once) */
     int refused;                    /* it refused our key: do not reconnect */
 };
 
