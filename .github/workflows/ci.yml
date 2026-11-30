@@ -5,13 +5,14 @@ on:
   pull_request:
 
 jobs:
-  week12:
+  build:
+    # The requirement: "make" on a fresh Ubuntu with only build-essential.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Build and run framedump tests
-        run: make -C week12 test
-      - name: Install valgrind and netcat for the acceptance checks
-        run: sudo apt-get update && sudo apt-get install -y valgrind netcat-openbsd
-      - name: Acceptance checks (includes valgrind, which macOS cannot run)
-        run: make -C week12 acceptance
+      - name: Build (zero warnings)
+        run: make 2>&1 | tee build.log && ! grep -q 'warning:' build.log
+      - name: Tests
+        run: make test
+      - name: Sanitizer build
+        run: make debug
