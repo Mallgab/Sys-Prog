@@ -205,5 +205,6 @@ What the AI did:
   Checked by hand that killing the sender mid-transfer deletes the partial file.
 
 What I did:
-- TODO: in Kali, send a small text file, a ~5 MB image and an empty file, and compare
-  `sha256sum` on both sides.
+- In Kali, sent `note.txt` (16 bytes), `photo.bin` (5 000 000 random bytes) and `empty.txt`
+  (0 bytes) from alice to bob, with bob in another folder (`~/peer2`): all three printed
+  "hash OK", and `sha256sum` matched for each pair (the empty file is `e3b0c442...`).
