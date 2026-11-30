@@ -3,7 +3,8 @@
 #   make debug   rebuild with AddressSanitizer + UndefinedBehaviorSanitizer
 #   make test    unit tests, then tests/smoke.sh (2 chats, encrypted and --plain),
 #                tests/group.sh (3 chats), tests/crypto.sh (mismatched keys),
-#                tests/file.sh (file transfer), tests/fallback.sh (NAT peer)
+#                tests/file.sh (file transfer), tests/fallback.sh (NAT peer),
+#                tests/hostile.sh (hostile input)
 #   make clean   remove everything make built
 #
 # Needs only a C compiler and make (Ubuntu: build-essential). No libraries:
@@ -51,6 +52,7 @@ test: chat tests/unit_tests tests/crypto_tests
 	bash tests/crypto.sh
 	bash tests/file.sh
 	bash tests/fallback.sh
+	bash tests/hostile.sh
 
 clean:
 	rm -f chat $(OBJS) tests/unit_tests tests/crypto_tests

@@ -238,3 +238,32 @@ What I did:
   connect timed out once (one stderr line), and the Chromebook joined about 6 s later.
 - TODO: for the video, also /peers on both, a file with matching sha256 on both
   machines, and Ctrl-C on one side.
+
+### Phase 6: hardening (30.11.2026)
+
+What the AI did:
+- Found that a peer sending half a frame froze the whole chat: `frame_recv` used
+  `read_all`, which waits for the full header and payload. Typing `CHAT` into `nc` was
+  enough. Now each peer has an input buffer: one `read()` per POLLIN, and `frame_parse`
+  takes out only whole frames (the header is still checked as soon as its 12 bytes are
+  there, so `0xFFFFFFFF` is refused before anything is allocated or awaited).
+- A connection that sends no HELLO within 10 s is closed (32 idle `nc` connections
+  would otherwise fill the peer table), and a MSG before HELLO is refused instead of
+  being shown as `<?>`.
+- `tests/hostile.sh` (in `make test`, Python as the attacker): wrong magic, wrong version,
+  `0xFFFFFFFF`, 64 KiB + 1, a MSG before HELLO, an escape sequence in a nick, half a
+  header kept open (the chat keeps working, and closes it after 10 s), an unknown type
+  (ignored), an escape in a message (shown as `?`), a FILE_BEGIN named `../evil`, and
+  random bytes to an encrypted chat. 21/21, also under ASan/UBSan.
+- The full suite found a bug in Phase 5's "connect anyway" rule: in `crypto.sh` a pair
+  with different keys was refused twice, because the refused connection arrived before
+  the beacon, and 6 s later the higher id connected anyway. Now a chat never uses the
+  rule toward an address that has ever connected to it (chats there can reach it).
+  `crypto.sh` 14/14 three times in a row, full `make test` passes, also under ASan/UBSan.
+- `tests/valgrind.sh` for Linux: three chats under memcheck, messages, a 1 MiB file to two
+  peers, one leaving by SIGINT; checks 0 errors and nothing definitely or possibly lost.
+
+What I did:
+- TODO: in Kali, `sudo apt install valgrind`, then `bash tests/valgrind.sh`, and
+  `make debug && make test`; note the results.
+- TODO: the hostile `nc` lines for the video.
