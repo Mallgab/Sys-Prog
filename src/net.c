@@ -111,7 +111,7 @@ int net_connect(struct in_addr ip, uint16_t port, int timeout_ms)
             goto fail;
         }
     }
-    if (fcntl(fd, F_SETFL, flags) < 0)   /* blocking again for read_all/write_all */
+    if (fcntl(fd, F_SETFL, flags) < 0)   /* blocking again (reads come after poll) */
         goto fail;
     return fd;
 fail:
@@ -161,84 +161,72 @@ const uint8_t *frame_build(uint8_t type, const uint8_t *payload, uint32_t len,
     return g_out;
 }
 
-/* Opens a sealed payload. Takes ownership of wire (always freed here).
- * On success *payload is the malloc'd plaintext (owned by the caller, NULL
- * when it is empty) and *len its length. */
-static int open_payload(const uint8_t hdr[FRAME_HEADER_LEN], uint8_t *wire,
+/* Copies or (with a key) opens the payload of one complete frame.
+ * wire points into the caller's buffer (borrowed). On RECV_OK *payload is a
+ * malloc'd copy of the plaintext, owned by the caller (NULL when empty). */
+static int take_payload(const uint8_t hdr[FRAME_HEADER_LEN], const uint8_t *wire,
                         uint8_t **payload, uint32_t *len, int *why)
 {
-    uint32_t plain_len;
+    uint32_t plain_len = *len;
     uint8_t empty[1];                    /* target for an empty plaintext */
     uint8_t *plain;
 
-    if (*len < CRYPTO_OVERHEAD) {        /* no room for nonce + MAC */
-        free(wire);
-        *len = 0;
-        *why = FRAME_BAD_MAC;
-        return RECV_BAD;
+    if (g_have_key) {
+        if (*len < CRYPTO_OVERHEAD) {    /* no room for nonce + MAC */
+            *why = FRAME_BAD_MAC;
+            return RECV_BAD;
+        }
+        plain_len = *len - CRYPTO_OVERHEAD;
     }
-    plain_len = *len - CRYPTO_OVERHEAD;
     plain = plain_len > 0 ? malloc(plain_len) : NULL;
-    if (plain_len > 0 && plain == NULL) {
-        free(wire);
-        *len = 0;
+    if (plain_len > 0 && plain == NULL)
         return RECV_ERROR;
+    if (g_have_key) {
+        if (chat_open(g_key, hdr, FRAME_HEADER_LEN, wire, *len,
+                      plain != NULL ? plain : empty) != 0) {
+            free(plain);
+            *why = FRAME_BAD_MAC;
+            return RECV_BAD;
+        }
+    } else if (plain_len > 0) {
+        memcpy(plain, wire, plain_len);
     }
-    if (chat_open(g_key, hdr, FRAME_HEADER_LEN, wire, *len,
-                  plain != NULL ? plain : empty) != 0) {
-        free(plain);
-        free(wire);
-        *len = 0;
-        *why = FRAME_BAD_MAC;
-        return RECV_BAD;
-    }
-    free(wire);
     *payload = plain;                    /* ownership moves to the caller */
     *len = plain_len;
     return RECV_OK;
 }
 
-int frame_recv(int fd, uint8_t *type, uint8_t **payload, uint32_t *len, int *why)
+int frame_parse(const uint8_t *buf, size_t avail, uint8_t *type, uint8_t **payload,
+                uint32_t *len, size_t *used, int *why)
 {
-    uint8_t hdr[FRAME_HEADER_LEN];
-    uint8_t *buf;
-    ssize_t r;
     int rc;
 
     *payload = NULL;
     *len = 0;
+    *used = 0;
 
     /* 1. The 12-byte header. */
-    r = read_all(fd, hdr, sizeof hdr);
-    if (r < 0)
-        return RECV_ERROR;
-    if (r < (ssize_t)sizeof hdr)
-        return RECV_CLOSED;             /* closed before or inside the header */
+    if (avail < FRAME_HEADER_LEN)
+        return RECV_MORE;
 
-    /* 2. Magic, version and length limit, BEFORE allocating anything. */
-    rc = frame_header_decode(hdr, type, len);
+    /* 2. Magic, version and length limit, as soon as the header is there:
+     *    a frame claiming 0xFFFFFFFF bytes is refused before we wait for it
+     *    or allocate anything. */
+    rc = frame_header_decode(buf, type, len);
     if (rc != FRAME_OK) {
         *why = rc;
         *len = 0;
         return RECV_BAD;
     }
-    if (*len == 0)                      /* encrypted frames are never empty */
-        return g_have_key ? open_payload(hdr, NULL, payload, len, why) : RECV_OK;
 
-    /* 3. The payload, into a buffer the caller will own. At most 64 KiB.
-     * It is read in full even if it will be refused, so the stream stays
-     * in step and close() does not reset the connection under the peer. */
-    buf = malloc(*len);
-    if (buf == NULL)
-        return RECV_ERROR;
-    r = read_all(fd, buf, *len);
-    if (r != (ssize_t)*len) {
-        free(buf);                      /* not handed out: freed here */
+    /* 3. The payload: wait until all of it is in the buffer. */
+    if (avail - FRAME_HEADER_LEN < *len)
+        return RECV_MORE;
+    *used = FRAME_HEADER_LEN + (size_t)*len;
+    rc = take_payload(buf, buf + FRAME_HEADER_LEN, payload, len, why);
+    if (rc != RECV_OK) {
         *len = 0;
-        return r < 0 ? RECV_ERROR : RECV_CLOSED;
+        *used = 0;
     }
-    if (g_have_key)
-        return open_payload(hdr, buf, payload, len, why);   /* takes buf */
-    *payload = buf;                     /* ownership moves to the caller */
-    return RECV_OK;
+    return rc;
 }

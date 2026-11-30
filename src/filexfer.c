@@ -58,9 +58,7 @@ size_t xfer_out_next(struct xfer_out *x, uint8_t *type, uint8_t *payload, int *d
     case XO_DATA:
         want = x->size - x->sent < FILE_CHUNK_MAX ? (size_t)(x->size - x->sent)
                                                   : FILE_CHUNK_MAX;
-        do {
-            r = read(x->fd, payload + FILE_DATA_HEAD_LEN, want);
-        } while (r < 0 && errno == EINTR);
+        r = read_all(x->fd, payload + FILE_DATA_HEAD_LEN, want);   /* retries EINTR */
         if (r > 0) {
             *type = FT_FILE_DATA;
             crypto_blake2b_update(&x->hash, payload + FILE_DATA_HEAD_LEN, (size_t)r);

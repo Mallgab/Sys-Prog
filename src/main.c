@@ -42,6 +42,7 @@
 
 #define CONNECT_TIMEOUT_MS 1000
 #define FALLBACK_AFTER_MS  6000    /* higher id connects after this long */
+#define HELLO_DEADLINE_MS  10000   /* a connection must say HELLO by then */
 #define RETRY_AFTER_MS     10000   /* after a failed connect (each try can
                                       freeze the loop for up to 1 s) */
 #define LINE_MAX_BYTES     4096    /* a longer typed line is sent in pieces */
@@ -207,6 +208,7 @@ static void add_connection(struct app *a, int fd, uint32_t id, int outgoing)
         return;
     }
     p->outgoing = outgoing;
+    p->since_ms = now_ms();
     if (send_hello(a, p) != 0)
         close_peer(a, p);
 }
@@ -256,6 +258,23 @@ static void on_beacon(struct app *a)
     }
     h->connect_failed = 0;
     add_connection(a, fd, h->id, 1);
+}
+
+/* A connection that has not sent HELLO 10 s after it was opened is closed.
+ * Otherwise 32 idle "nc" connections would fill the table and keep every
+ * real chat out. Downward loop: close_peer moves entries. */
+static void expire_silent(struct app *a)
+{
+    long now = now_ms();
+
+    for (int i = a->peers.count - 1; i >= 0; i--) {
+        struct peer *p = &a->peers.list[i];
+        if (!p->hello_done && now - p->since_ms >= HELLO_DEADLINE_MS) {
+            ui_status("closed a connection that sent no HELLO within %d s",
+                      HELLO_DEADLINE_MS / 1000);
+            close_peer(a, p);
+        }
+    }
 }
 
 /* Instances not heard for 10 s are gone: close their connection. */
@@ -369,32 +388,10 @@ static int on_file_frame(struct app *a, struct peer *p, uint8_t type,
     return 0;
 }
 
-/* A peer socket is readable: read exactly one frame and act on it. */
-static void on_peer(struct app *a, int fd)
+/* Acts on one whole frame from p. p may be closed when this returns. */
+static void handle_frame(struct app *a, struct peer *p, uint8_t type,
+                         const uint8_t *payload, uint32_t len)
 {
-    struct peer *p = peers_find_fd(&a->peers, fd);
-    uint8_t type;
-    uint8_t *payload;              /* owned here after RECV_OK: freed at the end */
-    uint32_t len;
-    int why = 0;
-    int r;
-
-    if (p == NULL)
-        return;                    /* closed earlier in this loop pass */
-    r = frame_recv(fd, &type, &payload, &len, &why);
-    if (r == RECV_CLOSED || r == RECV_ERROR) {
-        close_peer(a, p);
-        return;
-    }
-    if (r == RECV_BAD) {
-        ui_status("refused a frame from %s: %s; closing that connection",
-                  p->hello_done ? p->nick : "a new connection", frame_result_str(why));
-        if (why == FRAME_BAD_MAC)
-            mark_refused(a, p);
-        close_peer(a, p);
-        return;
-    }
-
     switch (type) {
     case FT_HELLO:
         on_hello(a, p, payload, len);
@@ -403,12 +400,13 @@ static void on_peer(struct app *a, int fd)
         uint64_t ts;
         const char *text;
         size_t text_len;
-        if (msg_decode(payload, len, &ts, &text, &text_len) != FRAME_OK) {
-            ui_status("refused a bad message; closing that connection");
+        if (!p->hello_done || msg_decode(payload, len, &ts, &text, &text_len) != FRAME_OK) {
+            ui_status("refused a %s; closing that connection",
+                      p->hello_done ? "bad message" : "message sent before HELLO");
             close_peer(a, p);
             break;
         }
-        ui_message(p->hello_done ? p->nick : "?", ts, text, text_len);
+        ui_message(p->nick, ts, text, text_len);
         break;
     }
     case FT_FILE_BEGIN:
@@ -426,7 +424,53 @@ static void on_peer(struct app *a, int fd)
     default:
         break;                     /* unknown type: ignore, keep the connection */
     }
-    free(payload);                 /* free(NULL) is fine for empty payloads */
+}
+
+/* A peer socket is readable: ONE read(), then every whole frame that is now
+ * in its buffer. Half a frame just waits there for the next read, so a peer
+ * that stops in the middle of a frame cannot freeze the loop. */
+static void on_peer(struct app *a, int fd)
+{
+    struct peer *p = peers_find_fd(&a->peers, fd);
+    ssize_t r;
+
+    if (p == NULL)
+        return;                    /* closed earlier in this loop pass */
+    r = peer_read(p);
+    if (r <= 0) {                  /* closed, or a read error */
+        close_peer(a, p);
+        return;
+    }
+    for (;;) {
+        uint8_t type;
+        uint8_t *payload;          /* owned here after RECV_OK: freed below */
+        uint32_t len;
+        size_t used;
+        int why = 0;
+        int rc;
+
+        p = peers_find_fd(&a->peers, fd);
+        if (p == NULL)
+            return;                /* the last frame closed it (BYE, bad frame) */
+        rc = frame_parse(p->in, p->in_len, &type, &payload, &len, &used, &why);
+        if (rc == RECV_MORE)
+            return;                /* the rest has not arrived yet */
+        if (rc == RECV_ERROR) {
+            close_peer(a, p);
+            return;
+        }
+        if (rc == RECV_BAD) {
+            ui_status("refused a frame from %s: %s; closing that connection",
+                      p->hello_done ? p->nick : "a new connection", frame_result_str(why));
+            if (why == FRAME_BAD_MAC)
+                mark_refused(a, p);
+            close_peer(a, p);
+            return;
+        }
+        peer_consume(p, used);     /* before handling: the handler may close p */
+        handle_frame(a, p, type, payload, len);
+        free(payload);             /* free(NULL) is fine for empty payloads */
+    }
 }
 
 /* ---------- typing ---------- */
@@ -659,6 +703,7 @@ int main(int argc, char **argv)
 
         discovery_send_if_due(&a.disc, now_ms());
         expire_heard(&a);
+        expire_silent(&a);
 
         fds[0].fd = a.listen_fd;
         fds[1].fd = a.disc.fd;
