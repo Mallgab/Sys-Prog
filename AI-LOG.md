@@ -269,8 +269,31 @@ What the AI did:
   peers, one leaving by SIGINT; checks 0 errors and nothing definitely or possibly lost.
 
 What I did:
-- TODO: in Kali, `sudo apt install valgrind`, then `bash tests/valgrind.sh`, and
-  `make debug && make test`; note the results.
+- In Kali (after the address fix, no other chats running): `make debug && make test`
+  passed every suite with no sanitizer reports, and `bash tests/valgrind.sh` passed
+  (three chats and a 1 MiB file under memcheck: 0 errors, nothing definitely or
+  possibly lost).
 - Hostile `nc` in Kali: two frames claiming `0xFFFFFFFF` bytes were each refused with
   "payload too long" while the chat stayed connected to the Chromebook. (Pasting a
   command into the chat tab sends it as a message: run them in a second tab.)
+
+### Phase 7: documentation (30.11.2026)
+
+What the AI did:
+- Wrote `README.md` (build, options, commands, output lines, tests, protocol tables,
+  architecture in short, how to show each extra, limits), `ARCHITECTURE.md` (modules and
+  ownership, the poll loop as ASCII, the buffers, the connect rule, the frame, one
+  message in 15 steps, discovery, file transfer) and `VIDEO-SCRIPT.md` (a checklist
+  before recording, then the shot list in the order of the requirements, about 14:30,
+  with commands and a tip per segment, and marked spots for my own words).
+- The message path in the course prompt says "read_all header, read_all payload"; since
+  Phase 6 the code reads once into a buffer instead, and ARCHITECTURE.md describes what
+  the code does and why.
+- While checking `/help` for the docs, found that `./chat < /dev/null` never ended on
+  macOS: poll() reports POLLNVAL for /dev/null there, and stdin was only checked for
+  POLLIN/POLLHUP/POLLERR, so the loop spun. POLLNVAL now counts too (read() then returns
+  0, end of input). Also aligned the `/help` columns.
+
+What I did:
+- TODO: read the three documents, put my own problems into the marked spots of
+  `VIDEO-SCRIPT.md`, make the repo public, and record.
