@@ -260,10 +260,17 @@ What the AI did:
   the beacon, and 6 s later the higher id connected anyway. Now a chat never uses the
   rule toward an address that has ever connected to it (chats there can reach it).
   `crypto.sh` 14/14 three times in a row, full `make test` passes, also under ASan/UBSan.
+- In Kali the same `crypto.sh` still failed (3 refusals instead of 2): on Linux a chat
+  hears a beacon both through the loopback broadcast and through eth0, so one machine
+  shows up as 127.0.0.1 AND as 172.20.10.3, and the address check above did not match.
+  Now every address of this machine (127.x and our own interface addresses) counts as
+  one ("reached locally"). The Mac never showed it: there beacons come only via en0.
 - `tests/valgrind.sh` for Linux: three chats under memcheck, messages, a 1 MiB file to two
   peers, one leaving by SIGINT; checks 0 errors and nothing definitely or possibly lost.
 
 What I did:
 - TODO: in Kali, `sudo apt install valgrind`, then `bash tests/valgrind.sh`, and
   `make debug && make test`; note the results.
-- TODO: the hostile `nc` lines for the video.
+- Hostile `nc` in Kali: two frames claiming `0xFFFFFFFF` bytes were each refused with
+  "payload too long" while the chat stayed connected to the Chromebook. (Pasting a
+  command into the chat tab sends it as a message: run them in a second tab.)
