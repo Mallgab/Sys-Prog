@@ -65,8 +65,9 @@ struct app {
     struct peers peers;
     struct line_buf in;
     uint32_t next_file_id;         /* the last file id we used */
-    struct in_addr reached_by[16]; /* addresses that have connected to us */
+    struct in_addr reached_by[16]; /* other machines that have connected to us */
     int n_reached_by;
+    int reached_locally;           /* a chat on this machine has connected to us */
 };
 
 /* Set by SIGINT/SIGTERM. The handler does nothing else: the loop sees the
@@ -191,6 +192,10 @@ static void mark_refused(struct app *a, const struct peer *p)
  * reach us, so they do not need the "connect anyway" rule. */
 static int reached_from(const struct app *a, struct in_addr ip)
 {
+    /* One machine can be heard as 127.0.0.1 AND as its LAN address (Linux
+     * delivers both broadcasts), so all its addresses count as one. */
+    if (discovery_is_local(ip))
+        return a->reached_locally;
     for (int i = 0; i < a->n_reached_by; i++)
         if (a->reached_by[i].s_addr == ip.s_addr)
             return 1;
@@ -222,7 +227,9 @@ static void on_accept(struct app *a)
 
     if (fd < 0)
         return;                    /* e.g. EINTR or the client gave up */
-    if (!reached_from(a, sa.sin_addr) && a->n_reached_by < 16)
+    if (discovery_is_local(sa.sin_addr))
+        a->reached_locally = 1;
+    else if (!reached_from(a, sa.sin_addr) && a->n_reached_by < 16)
         a->reached_by[a->n_reached_by++] = sa.sin_addr;
     add_connection(a, fd, 0, 0);   /* id 0: its HELLO will tell us who it is */
 }

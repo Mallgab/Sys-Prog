@@ -54,6 +54,10 @@ void discovery_send_if_due(struct discovery *d, long now_ms);
  * when this instance was not in the table before. */
 struct heard *discovery_receive(struct discovery *d, long now_ms, int *is_new);
 
+/* 1 if ip is this machine: 127.x.x.x or the address of one of our network
+ * interfaces. A chat on the same machine can be heard under any of them. */
+int discovery_is_local(struct in_addr ip);
+
 /* The entry for instance id, or NULL. */
 struct heard *discovery_find(struct discovery *d, uint32_t id);
 

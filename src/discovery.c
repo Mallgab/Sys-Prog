@@ -96,6 +96,21 @@ void discovery_send_if_due(struct discovery *d, long now_ms)
     freeifaddrs(list);
 }
 
+int discovery_is_local(struct in_addr ip)
+{
+    struct ifaddrs *list, *ifa;
+    int local = (ntohl(ip.s_addr) >> 24) == 127;
+
+    if (local || getifaddrs(&list) != 0)
+        return local;
+    for (ifa = list; ifa != NULL && !local; ifa = ifa->ifa_next)
+        if (ifa->ifa_addr != NULL && ifa->ifa_addr->sa_family == AF_INET &&
+            ((struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr == ip.s_addr)
+            local = 1;
+    freeifaddrs(list);
+    return local;
+}
+
 struct heard *discovery_find(struct discovery *d, uint32_t id)
 {
     for (int i = 0; i < HEARD_MAX; i++)
