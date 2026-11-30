@@ -1,0 +1,44 @@
+/* net.h -- reliable reads and writes, TCP sockets, and whole frames. */
+#ifndef NET_H
+#define NET_H
+
+#include <netinet/in.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+/* Reads exactly n bytes, retrying short reads and EINTR.
+ * Returns n; fewer than n if the peer closed first (0 = closed before any
+ * byte); -1 on an error (errno set). */
+ssize_t read_all(int fd, void *buf, size_t n);
+
+/* Writes exactly n bytes, retrying short writes and EINTR.
+ * Returns n, or -1 on an error (EPIPE if the peer is gone: SIGPIPE is ignored). */
+ssize_t write_all(int fd, const void *buf, size_t n);
+
+/* TCP listening socket on 0.0.0.0:port. port 0 = any free port.
+ * *actual_port receives the real port. Returns the fd or -1. */
+int net_listen(uint16_t port, uint16_t *actual_port);
+
+/* Connects to ip:port, giving up after timeout_ms so an unreachable peer
+ * cannot freeze the loop. Returns a blocking fd (owned by the caller) or -1. */
+int net_connect(struct in_addr ip, uint16_t port, int timeout_ms);
+
+/* Sends one frame (header + payload) with a single write_all.
+ * payload may be NULL when len is 0. Returns 0 or -1. */
+int frame_send(int fd, uint8_t type, const uint8_t *payload, uint32_t len);
+
+enum recv_result {
+    RECV_OK,       /* a whole frame was read */
+    RECV_CLOSED,   /* the peer closed (also in the middle of a frame) */
+    RECV_ERROR,    /* read() failed */
+    RECV_BAD       /* the header broke the rules; *why says which */
+};
+
+/* Reads one whole frame. On RECV_OK, *payload is a malloc'd buffer of *len
+ * bytes that the CALLER owns and must free() (NULL when *len is 0).
+ * On every other result *payload is NULL and nothing needs freeing.
+ * For RECV_BAD, *why is a frame_result (bad magic, too long, ...). */
+int frame_recv(int fd, uint8_t *type, uint8_t **payload, uint32_t *len, int *why);
+
+#endif
