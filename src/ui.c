@@ -59,8 +59,8 @@ void ui_status(const char *fmt, ...)
 void ui_help(void)
 {
     ui_status("type a line and press Enter to send it to everyone");
-    ui_status("/file PATH  send a file to everyone (saved in their downloads/)");
-    ui_status("/peers  list connected peers");
-    ui_status("/help   this text");
-    ui_status("/quit   leave (Ctrl-C and Ctrl-D also work)");
+    ui_status("/file PATH   send a file to everyone (saved in their downloads/)");
+    ui_status("/peers       list connected peers (nick, id, IP:port)");
+    ui_status("/help        this text");
+    ui_status("/quit        leave (Ctrl-C and Ctrl-D also work)");
 }

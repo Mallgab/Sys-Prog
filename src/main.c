@@ -761,7 +761,9 @@ int main(int argc, char **argv)
             on_accept(&a);
         if (fds[1].revents & POLLIN)
             on_beacon(&a);
-        if (fds[2].revents & (POLLIN | POLLHUP | POLLERR))
+        /* POLLNVAL too: macOS cannot poll some files (e.g. stdin from
+         * /dev/null) and says so; read() then returns 0 = end of input. */
+        if (fds[2].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))
             on_stdin(&a);
     }
 
