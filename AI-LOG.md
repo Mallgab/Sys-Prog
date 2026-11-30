@@ -233,6 +233,8 @@ What the AI did:
 What I did:
 - Installed `build-essential` on the Chromebook's Debian, found it fell off the hotspot
   once (asleep / another Wi-Fi), and got it joining Kali.
-- TODO: after the fix, run the two-machine test with the Chromebook several times
-  (restart both chats, so either side gets the lower id): same commit, /peers showing
-  the other IP, messages, a file with matching sha256, leaving.
+- After the fix, Kali and the Chromebook (both at `9d14e8c`): with Kali's id higher, the
+  Chromebook connected at once and messages went both ways; with Kali's id lower, Kali's
+  connect timed out once (one stderr line), and the Chromebook joined about 6 s later.
+- TODO: for the video, also /peers on both, a file with matching sha256 on both
+  machines, and Ctrl-C on one side.
