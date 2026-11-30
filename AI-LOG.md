@@ -158,3 +158,26 @@ What the AI did:
 What I did:
 - TODO: in Kali, run three chats in three terminals, check `ss -tnp | grep chat` shows
   3 connections (6 lines), then `kill -9` one and Ctrl-C another and watch the "left" lines.
+
+### Phase 3: encryption (30.11.2026)
+
+What the AI did:
+- Vendored Monocypher 4.0.2 (`third_party/monocypher.c`, `.h`, `LICENCE.md`: BSD-2 or CC0)
+  from the author's GitHub tag; it builds with our flags and zero warnings.
+- Wrote `src/crypto.c`: the key is BLAKE2b-256 of `--key PASSPHRASE` (default passphrase
+  documented); every frame payload becomes nonce(24, random) | MAC(16) | ciphertext with
+  XChaCha20-Poly1305 (`crypto_aead_lock`), and the 12-byte header is the associated data,
+  so changing the type or length fails the MAC. `net.c` seals in `frame_send` and opens in
+  `frame_recv`; a wrong MAC closes that connection. `--plain` turns it off.
+- A refused instance is remembered in the heard table, so the side that connects does not
+  retry every 2 s (one "refused" line per pair, not one per beacon).
+- Tests: `tests/test_crypto.c` (round trip, wrong key, a flipped ciphertext bit, a changed
+  MAC, a changed header, too short, fresh nonces, empty payload), smoke runs both
+  encrypted and `--plain`, `tests/crypto.sh` (three chats with different keys or `--plain`:
+  nobody joins, each refusal printed once). Also clean under ASan/UBSan.
+- The first `crypto.sh` run failed because my Kali chats (still the Phase 2 build, which
+  has no encryption) kept connecting to the Mac test chats.
+
+What I did:
+- TODO: tcpdump proof in Kali: the secret word is visible with `--plain`, and not without it.
+- Stopped the old Kali chats; then `crypto.sh` passed 14/14 and the whole `make test` passed.
