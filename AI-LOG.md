@@ -186,3 +186,24 @@ What I did:
 - Learned: tcpdump block-buffers into a pipe, so `| grep` showed nothing until I added `-l`
   (and `grep --line-buffered`).
 - Stopped the old Kali chats; then `crypto.sh` passed 14/14 and the whole `make test` passed.
+
+### Phase 4: file transfer (30.11.2026)
+
+What the AI did:
+- Added the FILE_BEGIN / FILE_DATA / FILE_END formats to `frame.c` (named offsets; a name
+  with `/`, `\`, `..` or control characters is refused when decoding) and `src/filexfer.c`:
+  per peer one outgoing and one incoming transfer, BLAKE2b-256 over the file, one 32 KiB
+  chunk per loop pass, `downloads/<name>` created with `O_EXCL` (never overwrites; an
+  existing name gets `-1`, `-2`, ...), and a failed or interrupted file is deleted.
+- Changed how frames are written: every frame now goes into the peer's output buffer and
+  is written with `send(MSG_DONTWAIT)`, and poll() waits for POLLOUT while bytes are left.
+  With blocking writes, two chats sending files to each other could both block in write()
+  and never read again. A new chunk is made only when that peer's buffer is empty.
+- Tests: unit tests for names and the three formats; `tests/file.sh` (text file, 5 MiB
+  random file, empty file, a repeated name -> `note-1.txt`, a missing file, 5 MiB in both
+  directions at once, a chat line during the transfer): 16/16, also under ASan/UBSan.
+  Checked by hand that killing the sender mid-transfer deletes the partial file.
+
+What I did:
+- TODO: in Kali, send a small text file, a ~5 MB image and an empty file, and compare
+  `sha256sum` on both sides.
