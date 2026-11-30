@@ -119,3 +119,21 @@ What the AI did:
 
 What I did:
 - TODO: make the GitHub repo public and check what the public history shows.
+
+### Phase 1: minimum task (30.11.2026)
+
+What the AI did:
+- Wrote the modules `src/frame.c` (every wire format with named offsets, big-endian shifts),
+  `net.c` (`read_all`, `write_all`, listen, connect with a 1 s timeout, `frame_send` in one
+  write, `frame_recv` that checks the length before `malloc`), `discovery.c` (UDP 47474
+  beacons to 127.255.255.255 and every interface's broadcast, the "heard" table, 10 s
+  expiry, `getrandom` ids), `peers.c` (the TCP connection table), `ui.c` (output and
+  commands) and `main.c` (arguments, the poll loop, the lower-id connect rule, HELLO dedup).
+- Wrote `tests/test_frame.c` (unit tests for every format, including 0xFFFFFFFF, wrong magic
+  or version, truncated and malformed payloads) and `tests/smoke.sh` (two chats, no address).
+- Checked on macOS: zero warnings, unit tests 0 failures, smoke 10/10, the same under
+  ASan/UBSan, and hostile `nc` input (wrong magic, wrong version, length 0xFFFFFFFF) refused
+  and closed in 0.05 s for all three while a real peer kept chatting; an unknown type is ignored.
+
+What I did:
+- TODO: run `make && make test` in the Kali VM (the target OS) and note the result here.
