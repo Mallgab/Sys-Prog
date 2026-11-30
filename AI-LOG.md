@@ -101,3 +101,21 @@ What the AI did:
 
 What I did:
 - TODO: read `mesh.h` first, then `mesh.c`, and be able to explain why the split runs both ways.
+
+## Video submission rework
+
+The course work is now submitted as a recorded video (deadline 06.12.2026), with a new design
+of my own (see `claude-code-prompt-video.md`, kept outside the repo). The previous rung 2
+version for the oral defense is preserved under the git tag `oral-defense-rung2`.
+
+### Phase 0: setup (30.11.2026)
+
+What the AI did:
+- Tagged the old version `oral-defense-rung2`, then removed `week12/`, `skeleton/`,
+  `PERFORMANCE.md` and the old Makefile from the working tree (they stay in git history).
+- Wrote the new `.gitignore` (`chat`, `*.o`, `downloads/`, test output), a top-level `Makefile`
+  (`all`, `debug`, `test`, `clean`) building `./chat` from `src/`, a placeholder `src/main.c`, a
+  stub `README.md`, and a CI job that checks the build, the warnings, the tests and `make debug` on Ubuntu.
+
+What I did:
+- TODO: make the GitHub repo public and check what the public history shows.
