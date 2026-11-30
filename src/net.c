@@ -137,27 +137,28 @@ void net_set_key(const uint8_t *key)
     }
 }
 
-/* Header + payload are built here first so a frame costs one write().
- * Owner: net.c (static storage; one thread, so one buffer is enough). */
+/* Header + payload are built here first, then copied to a peer's output
+ * buffer. Owner: net.c (static storage; one thread, so one buffer is enough). */
 static uint8_t g_out[FRAME_HEADER_LEN + FRAME_MAX_PAYLOAD];
 
-int frame_send(int fd, uint8_t type, const uint8_t *payload, uint32_t len)
+const uint8_t *frame_build(uint8_t type, const uint8_t *payload, uint32_t len,
+                           size_t *total)
 {
     size_t wire_len = (size_t)len + (g_have_key ? CRYPTO_OVERHEAD : 0);
-    size_t total = FRAME_HEADER_LEN + wire_len;
 
     if (wire_len > FRAME_MAX_PAYLOAD)
-        return -1;                       /* never send what we would refuse */
+        return NULL;                     /* never send what we would refuse */
     frame_header_encode(g_out, type, (uint32_t)wire_len);
     if (g_have_key) {
         /* The header is the associated data: authenticated, not encrypted. */
         if (chat_seal(g_key, g_out, FRAME_HEADER_LEN, payload, len,
                       g_out + FRAME_HEADER_LEN) != 0)
-            return -1;
+            return NULL;
     } else if (len > 0) {
         memcpy(g_out + FRAME_HEADER_LEN, payload, len);
     }
-    return write_all(fd, g_out, total) == (ssize_t)total ? 0 : -1;
+    *total = FRAME_HEADER_LEN + wire_len;
+    return g_out;
 }
 
 /* Opens a sealed payload. Takes ownership of wire (always freed here).

@@ -13,7 +13,9 @@
  * to, we connect only if OUR instance id is LOWER. So every pair of chats
  * gets exactly one TCP connection, and N chats form a full mesh.
  *
- * Every frame payload is encrypted (crypto.h) unless --plain is given. */
+ * Every frame payload is encrypted (crypto.h) unless --plain is given.
+ * Writes never block: frames wait in each peer's output buffer (peers.h),
+ * and a file goes out one 32 KiB chunk per loop pass (filexfer.h). */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <poll.h>
@@ -27,6 +29,7 @@
 
 #include "crypto.h"
 #include "discovery.h"
+#include "filexfer.h"
 #include "frame.h"
 #include "net.h"
 #include "peers.h"
@@ -50,6 +53,7 @@ struct app {
     struct discovery disc;
     struct peers peers;
     struct line_buf in;
+    uint32_t next_file_id;         /* the last file id we used */
 };
 
 /* Set by SIGINT/SIGTERM. The handler does nothing else: the loop sees the
@@ -122,18 +126,36 @@ static int parse_args(int argc, char **argv, struct options *o)
 
 /* ---------- connections ---------- */
 
-static int send_hello(struct app *a, int fd)
+/* Queues one frame for p and writes what the socket takes now.
+ * Returns 0, or -1 if the connection should be closed. */
+static int send_frame(struct peer *p, uint8_t type, const uint8_t *payload, size_t len)
+{
+    size_t total;
+    const uint8_t *frame = frame_build(type, payload, (uint32_t)len, &total);
+
+    if (frame == NULL || peer_queue(p, frame, total) != 0)
+        return -1;
+    return peer_flush(p);
+}
+
+static int send_hello(struct app *a, struct peer *p)
 {
     uint8_t payload[HELLO_MAX_LEN];
     size_t n = hello_encode(payload, a->my_id, a->nick);
 
-    return frame_send(fd, FT_HELLO, payload, (uint32_t)n);
+    return send_frame(p, FT_HELLO, payload, n);
 }
 
 /* Closes a connection. A peer that had joined gets exactly one "left" line:
- * after this it is no longer in the table, so it cannot be closed twice. */
+ * after this it is no longer in the table, so it cannot be closed twice.
+ * A file still coming from it is deleted (by peers_remove). */
 static void close_peer(struct app *a, struct peer *p)
 {
+    if (p->recv.active)
+        ui_status("stopped receiving %s from %s; deleted the partial file",
+                  p->recv.path, p->nick);
+    if (p->send.active)
+        ui_status("stopped sending %s to %s", p->send.name, p->nick);
     if (p->hello_done)
         ui_status("%s left", p->nick);
     peers_remove(&a->peers, p);
@@ -160,7 +182,7 @@ static void add_connection(struct app *a, int fd, uint32_t id)
         close(fd);                 /* the table did not take it, so it is ours */
         return;
     }
-    if (send_hello(a, fd) != 0)
+    if (send_hello(a, p) != 0)
         close_peer(a, p);
 }
 
@@ -240,6 +262,59 @@ static void on_hello(struct app *a, struct peer *p, const uint8_t *pl, uint32_t 
     ui_status("%s joined", p->nick);
 }
 
+/* FILE_BEGIN / FILE_DATA / FILE_END from p. Returns -1 only for a payload
+ * that breaks the format (the caller closes the connection); a transfer
+ * that fails is stopped and reported, but the chat goes on. */
+static int on_file_frame(struct app *a, struct peer *p, uint8_t type,
+                         const uint8_t *pl, uint32_t len)
+{
+    struct xfer_in *x = &p->recv;
+    const char *why = "";
+    uint32_t id;
+    (void)a;
+
+    if (!p->hello_done)
+        return -1;                 /* files only after HELLO */
+    if (type == FT_FILE_BEGIN) {
+        uint64_t size;
+        char name[FILE_NAME_MAX + 1];
+        if (file_begin_decode(pl, len, &id, &size, name) != FRAME_OK)
+            return -1;             /* includes unsafe names like "../x" */
+        if (x->active) {
+            ui_status("%s started a new file; deleted the unfinished %s", p->nick, x->path);
+            xfer_in_abort(x);
+        }
+        if (xfer_in_begin(x, id, size, name, &why) != 0)
+            ui_status("cannot save %s from %s: %s", name, p->nick, why);
+        else
+            ui_status("receiving %s from %s (%llu bytes)", x->path, p->nick,
+                      (unsigned long long)size);
+    } else if (type == FT_FILE_DATA) {
+        const uint8_t *data;
+        size_t n;
+        if (file_data_decode(pl, len, &id, &data, &n) != FRAME_OK)
+            return -1;
+        if (!x->active || id != x->id)
+            return 0;              /* a transfer we did not start: ignore */
+        if (xfer_in_data(x, data, n, &why) != 0) {
+            ui_status("stopped receiving %s from %s: %s; deleted it", x->path, p->nick, why);
+            xfer_in_abort(x);
+        }
+    } else {
+        uint8_t hash[FILE_HASH_LEN];
+        if (file_end_decode(pl, len, &id, hash) != FRAME_OK)
+            return -1;
+        if (!x->active || id != x->id)
+            return 0;
+        if (xfer_in_end(x, hash, &why) == 0)
+            ui_status("received %s (%llu bytes, hash OK)", x->path,
+                      (unsigned long long)x->size);
+        else
+            ui_status("%s from %s: %s; deleted it", x->path, p->nick, why);
+    }
+    return 0;
+}
+
 /* A peer socket is readable: read exactly one frame and act on it. */
 static void on_peer(struct app *a, int fd)
 {
@@ -282,6 +357,15 @@ static void on_peer(struct app *a, int fd)
         ui_message(p->hello_done ? p->nick : "?", ts, text, text_len);
         break;
     }
+    case FT_FILE_BEGIN:
+    case FT_FILE_DATA:
+    case FT_FILE_END:
+        if (on_file_frame(a, p, type, payload, len) != 0) {
+            ui_status("refused a bad file frame from %s; closing that connection",
+                      p->hello_done ? p->nick : "a new connection");
+            close_peer(a, p);
+        }
+        break;
     case FT_BYE:
         close_peer(a, p);          /* prints "* nick left" */
         break;
@@ -303,8 +387,91 @@ static void send_text(struct app *a, const char *text, size_t len)
 
     for (int i = a->peers.count - 1; i >= 0; i--) {
         struct peer *p = &a->peers.list[i];
-        if (frame_send(p->fd, FT_MSG, payload, (uint32_t)n) != 0)
+        if (send_frame(p, FT_MSG, payload, n) != 0)
             close_peer(a, p);
+    }
+}
+
+/* /file PATH: starts sending the file to every peer that has joined. Each
+ * peer gets its own open file and its own progress, so a slow peer does not
+ * hold back a fast one. The chunks go out from pump_files(). */
+static void start_file(struct app *a, const char *arg, size_t len)
+{
+    char path[4096];
+    int started = 0;
+    uint64_t size = 0;
+    const char *why = "";
+
+    while (len > 0 && arg[0] == ' ') { arg++; len--; }          /* trim */
+    while (len > 0 && arg[len - 1] == ' ') len--;
+    if (len == 0 || len >= sizeof path) {
+        ui_status("usage: /file PATH");
+        return;
+    }
+    memcpy(path, arg, len);
+    path[len] = '\0';
+    a->next_file_id++;
+    for (int i = 0; i < a->peers.count; i++) {
+        struct peer *p = &a->peers.list[i];
+        if (!p->hello_done)
+            continue;
+        if (p->send.active) {
+            ui_status("still sending %s to %s; send this one when it is done",
+                      p->send.name, p->nick);
+            continue;
+        }
+        if (xfer_out_start(&p->send, path, a->next_file_id, &why) != 0) {
+            ui_status("cannot send %s: %s", path, why);
+            return;                /* the same reason for every peer */
+        }
+        size = p->send.size;
+        started++;
+    }
+    if (started > 0)
+        ui_status("sending %s (%llu bytes) to %d peer(s)", path,
+                  (unsigned long long)size, started);
+    else if (a->peers.count == 0)
+        ui_status("no peers connected");
+}
+
+/* 1 if some peer has a file to send and an empty output buffer, i.e. the
+ * next chunk could be made right now (so poll() must not sleep). */
+static int files_ready(const struct app *a)
+{
+    for (int i = 0; i < a->peers.count; i++)
+        if (a->peers.list[i].send.active && a->peers.list[i].out_len == 0)
+            return 1;
+    return 0;
+}
+
+/* One chunk per peer per loop pass, and only to a peer whose previous
+ * chunk has left the buffer: a fast LAN fills quickly, a slow peer just
+ * gets its next chunk later. Downward loop: close_peer moves entries. */
+static void pump_files(struct app *a)
+{
+    static uint8_t payload[XFER_PAYLOAD_MAX];   /* owner: pump_files */
+
+    for (int i = a->peers.count - 1; i >= 0; i--) {
+        struct peer *p = &a->peers.list[i];
+        uint8_t type;
+        int done;
+        size_t n;
+
+        if (!p->send.active || p->out_len > 0)
+            continue;
+        n = xfer_out_next(&p->send, &type, payload, &done);
+        if (send_frame(p, type, payload, n) != 0) {
+            close_peer(a, p);
+            continue;
+        }
+        if (done) {
+            if (p->send.failed)
+                ui_status("could not read all of %s; %s will delete it", p->send.name, p->nick);
+            else
+                ui_status("sent %s to %s (%llu bytes)", p->send.name, p->nick,
+                          (unsigned long long)p->send.size);
+            xfer_out_stop(&p->send);
+        }
     }
 }
 
@@ -330,6 +497,7 @@ static void on_line(struct app *a, const char *line, size_t len)
     case CMD_PEERS:   list_peers(a); break;
     case CMD_HELP:    ui_help(); break;
     case CMD_QUIT:    g_stop = 1; break;
+    case CMD_FILE:    start_file(a, line + 6, len - 6); break;
     case CMD_UNKNOWN: ui_status("unknown command, try /help"); break;
     case CMD_EMPTY:   break;
     }
@@ -447,10 +615,14 @@ int main(int argc, char **argv)
             fds[i].events = POLLIN;
             fds[i].revents = 0;
         }
+        for (int i = 0; i < npeers; i++)       /* bytes waiting: tell us when */
+            if (a.peers.list[i].out_len > 0)   /* the socket takes more */
+                fds[3 + i].events |= POLLOUT;
 
-        /* Sleep until data arrives or the next beacon is due (at most 1 s). */
+        /* Sleep until data arrives or the next beacon is due (at most 1 s),
+         * but not at all while a file chunk can be made right away. */
         wait = a.disc.next_send_ms - now_ms();
-        if (wait < 0)
+        if (wait < 0 || files_ready(&a))
             wait = 0;
         if (wait > 1000)
             wait = 1000;
@@ -464,9 +636,15 @@ int main(int argc, char **argv)
 
         /* Peers first. on_peer looks each fd up again, so a peer closed
          * earlier in this pass is simply skipped. */
-        for (int i = 0; i < npeers; i++)
+        for (int i = 0; i < npeers; i++) {
+            struct peer *p;
             if (fds[3 + i].revents & (POLLIN | POLLHUP | POLLERR))
                 on_peer(&a, fds[3 + i].fd);
+            p = peers_find_fd(&a.peers, fds[3 + i].fd);
+            if (p != NULL && (fds[3 + i].revents & POLLOUT) && peer_flush(p) != 0)
+                close_peer(&a, p);
+        }
+        pump_files(&a);
         if (fds[0].revents & POLLIN)
             on_accept(&a);
         if (fds[1].revents & POLLIN)
@@ -475,10 +653,16 @@ int main(int argc, char **argv)
             on_stdin(&a);
     }
 
-    /* Clean shutdown: BYE to every peer, then close every fd. */
+    /* Clean shutdown: BYE to every peer, then close every fd and free every
+     * buffer. Best effort: a peer that is not reading may miss the BYE, but
+     * it still sees the connection close. */
     while (a.peers.count > 0) {
         struct peer *p = &a.peers.list[a.peers.count - 1];
-        (void)frame_send(p->fd, FT_BYE, NULL, 0);   /* it may be gone already */
+        if (p->send.active)
+            ui_status("stopped sending %s to %s", p->send.name, p->nick);
+        if (p->recv.active)
+            ui_status("stopped receiving %s; deleted the partial file", p->recv.path);
+        (void)send_frame(p, FT_BYE, NULL, 0);
         peers_remove(&a.peers, p);
     }
     discovery_close(&a.disc);

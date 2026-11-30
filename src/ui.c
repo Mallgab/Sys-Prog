@@ -25,6 +25,8 @@ enum command ui_parse(const char *line, size_t len)
         return CMD_HELP;
     if (is_cmd(line, len, "/quit"))
         return CMD_QUIT;
+    if (len > 6 && memcmp(line, "/file ", 6) == 0)
+        return CMD_FILE;
     return CMD_UNKNOWN;
 }
 
@@ -57,6 +59,7 @@ void ui_status(const char *fmt, ...)
 void ui_help(void)
 {
     ui_status("type a line and press Enter to send it to everyone");
+    ui_status("/file PATH  send a file to everyone (saved in their downloads/)");
     ui_status("/peers  list connected peers");
     ui_status("/help   this text");
     ui_status("/quit   leave (Ctrl-C and Ctrl-D also work)");

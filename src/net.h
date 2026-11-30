@@ -29,9 +29,13 @@ int net_connect(struct in_addr ip, uint16_t port, int timeout_ms);
  * frame_recv opens it (see crypto.h); without one, payloads go in the clear. */
 void net_set_key(const uint8_t *key);
 
-/* Sends one frame (header + payload) with a single write_all, sealed if a
- * key is set. payload may be NULL when len is 0. Returns 0 or -1. */
-int frame_send(int fd, uint8_t type, const uint8_t *payload, uint32_t len);
+/* Builds one whole frame (header + payload, sealed if a key is set) and
+ * returns a pointer to it, with its length in *total; the bytes stay valid
+ * until the next call (a static buffer owned by net.c). payload may be NULL
+ * when len is 0. Returns NULL if it would be too long or no nonce could be
+ * made. The caller queues the bytes for a peer (peers.h). */
+const uint8_t *frame_build(uint8_t type, const uint8_t *payload, uint32_t len,
+                           size_t *total);
 
 enum recv_result {
     RECV_OK,       /* a whole frame was read */
