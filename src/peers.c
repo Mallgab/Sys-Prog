@@ -19,7 +19,7 @@ struct peer *peers_add(struct peers *ps, int fd, uint32_t id)
     if (ps->count >= PEERS_MAX)
         return NULL;
     p = &ps->list[ps->count++];
-    memset(p, 0, sizeof *p);     /* out = NULL, no transfers */
+    memset(p, 0, sizeof *p);     /* in = out = NULL: no buffers yet */
     p->fd = fd;
     p->id = id;
     return p;
@@ -114,8 +114,6 @@ void peers_remove(struct peers *ps, struct peer *p)
 {
     struct peer *last = &ps->list[ps->count - 1];
 
-    xfer_out_stop(&p->send);
-    xfer_in_abort(&p->recv);
     free(p->out);
     free(p->in);
     close(p->fd);

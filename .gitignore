@@ -5,9 +5,6 @@
 tests/unit_tests
 tests/crypto_tests
 
-# Files received by /file
-downloads/
-
 # Test output and captures
 tests/out/
 *.log

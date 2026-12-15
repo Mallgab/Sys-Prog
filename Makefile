@@ -3,8 +3,7 @@
 #   make debug   rebuild with AddressSanitizer + UndefinedBehaviorSanitizer
 #   make test    unit tests, then tests/smoke.sh (2 chats, encrypted and --plain),
 #                tests/group.sh (3 chats), tests/crypto.sh (mismatched keys),
-#                tests/file.sh (file transfer), tests/fallback.sh (NAT peer),
-#                tests/hostile.sh (hostile input)
+#                tests/fallback.sh (NAT peer), tests/hostile.sh (hostile input)
 #   make clean   remove everything make built
 #
 # Needs only a C compiler and make (Ubuntu: build-essential). No libraries:
@@ -18,7 +17,7 @@ CPPFLAGS = -D_DEFAULT_SOURCE -Isrc -Ithird_party
 LDFLAGS  =
 
 SRCS    = src/main.c src/net.c src/frame.c src/discovery.c src/peers.c src/ui.c \
-          src/crypto.c src/filexfer.c third_party/monocypher.c
+          src/crypto.c third_party/monocypher.c
 OBJS    = $(SRCS:.c=.o)
 HEADERS = $(wildcard src/*.h) third_party/monocypher.h
 
@@ -50,7 +49,6 @@ test: chat tests/unit_tests tests/crypto_tests
 	ARGS=--plain bash tests/smoke.sh
 	bash tests/group.sh
 	bash tests/crypto.sh
-	bash tests/file.sh
 	bash tests/fallback.sh
 	bash tests/hostile.sh
 

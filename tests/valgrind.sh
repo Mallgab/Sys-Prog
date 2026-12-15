@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# valgrind.sh -- three chats under Valgrind (memcheck): messages, a 1 MiB
-# file from a to b and c, then b leaves with SIGINT (Ctrl-C) and a and c by
-# end of input. Every chat must report 0 errors and 0 bytes "definitely"
+# valgrind.sh -- three chats under Valgrind (memcheck): messages from a and
+# c, then b leaves with SIGINT (Ctrl-C) and a and c by end of input. Every chat must report 0 errors and 0 bytes "definitely"
 # or "possibly lost". ("Still reachable" blocks, if any, belong to the C
 # library, e.g. its time zone cache for localtime_r; the summary is printed.)
 #
@@ -32,10 +31,9 @@ VG=(valgrind --leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=def
     --error-exitcode=99)
 
 rm -rf "$OUT/va" "$OUT/vb" "$OUT/vc"; mkdir -p "$OUT/va" "$OUT/vb" "$OUT/vc"
-head -c 1048576 /dev/urandom > "$OUT/va/blob.bin"
 
 # Valgrind makes each chat about 20x slower: generous sleeps.
-( sleep 10; echo "hello from a"; sleep 2; echo "/file blob.bin"; sleep 18 ) |
+( sleep 10; echo "hello from a"; sleep 20 ) |
     (cd "$OUT/va" && exec "${VG[@]}" --log-file="$OUT/va.vg" "$CHAT" --nick a) > "$OUT/va.log" 2>&1 &
 pid_a=$!
 ( sleep 40 ) |
@@ -58,7 +56,7 @@ for me in a b c; do
     check "$me: nothing possibly lost"     "$(count 'possibly lost: [1-9]' "$vg")" 0
 done
 for me in b c; do
-    check "$me: blob.bin hash OK" "$(count '^\* received downloads/blob\.bin \(1048576 bytes, hash OK\)$' "$OUT/v$me.log")" 1
+    check "$me: got a's message" "$(count '^\[[0-9:]{8}\] <a>: hello from a$' "$OUT/v$me.log")" 1
 done
 check "a exit status" "$status_a" 0
 check "b exit status (SIGINT)" "$status_b" 0

@@ -9,8 +9,7 @@
 #   a MSG before any HELLO            -> refused, not shown
 #   a HELLO whose nick has an escape  -> refused
 #   after a good HELLO: an unknown type (ignored, connection kept), a MSG
-#   with a terminal escape (shown with '?'), a FILE_BEGIN named "../evil"
-#       (refused, nothing written)
+#   with a terminal escape (shown with '?')
 #   to the encrypted chat y: a frame with random bytes -> bad MAC, closed
 #
 #   bash tests/hostile.sh       (make test runs it; takes about 15 s;
@@ -104,8 +103,6 @@ good.sendall(msg(b"still alive"))                     # shown: x was not frozen
 good.sendall(msg(b"red \x1b[31m text"))               # shown with '?'
 time.sleep(0.5)
 print("good_after_unknown_type closed=%s" % closed_by_chat(good, 0.5))
-good.sendall(frame(3, struct.pack(">IQ", 9, 5) + bytes([7]) + b"../evil"))
-print("file_dotdot closed=%s" % closed_by_chat(good))
 good.close()
 
 # Encrypted chat: random bytes cannot pass the MAC.
@@ -136,8 +133,6 @@ check "x kept working during a half frame" "$(count '^\[[0-9:]{8}\] <ok>: still 
 check "unknown type ignored, kept open"  "$(count '^good_after_unknown_type closed=False' "$H")" 1
 check "escape shown as '?'"              "$(count '^\[[0-9:]{8}\] <ok>: red \?\[31m text$' "$OUT/hx.log")" 1
 check "no raw escape byte in the output" "$(grep -c $'\x1b' "$OUT/hx.log")" 0
-check "FILE_BEGIN ../evil closed it"     "$(count '^file_dotdot closed=True' "$H")" 1
-check "nothing written outside downloads/" "$(ls "$OUT" | grep -c evil)" 0
 check "half header closed by the deadline" "$(count '^half_header closed=True after=1[0-3]$' "$H")" 1
 # y refuses x once anyway (x is --plain), plus once for the random bytes.
 check "y says authentication failed"     "$(count 'authentication failed' "$OUT/hy.log")" 2

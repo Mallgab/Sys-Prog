@@ -1,20 +1,10 @@
-/* net.h -- reliable reads and writes, TCP sockets, and whole frames. */
+/* net.h -- TCP sockets, and building and parsing whole frames. */
 #ifndef NET_H
 #define NET_H
 
 #include <netinet/in.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <sys/types.h>
-
-/* Reads exactly n bytes, retrying short reads and EINTR.
- * Returns n; fewer than n if the peer closed first (0 = closed before any
- * byte); -1 on an error (errno set). */
-ssize_t read_all(int fd, void *buf, size_t n);
-
-/* Writes exactly n bytes, retrying short writes and EINTR.
- * Returns n, or -1 on an error (EPIPE if the peer is gone: SIGPIPE is ignored). */
-ssize_t write_all(int fd, const void *buf, size_t n);
 
 /* TCP listening socket on 0.0.0.0:port. port 0 = any free port.
  * *actual_port receives the real port. Returns the fd or -1. */
@@ -40,21 +30,20 @@ const uint8_t *frame_build(uint8_t type, const uint8_t *payload, uint32_t len,
 enum recv_result {
     RECV_OK,       /* one whole frame was taken from the buffer */
     RECV_MORE,     /* not a whole frame yet: wait for more bytes */
-    RECV_BAD,      /* the header broke the rules, or (with a key) the MAC
+    RECV_BAD       /* the header broke the rules, or (with a key) the MAC
                       was wrong; *why says which */
-    RECV_ERROR     /* out of memory */
 };
 
 /* Takes the first frame from buf, which holds the avail bytes received so
- * far from one peer, and opens it if a key is set (then *payload and *len
- * are the PLAINTEXT). Never blocks and never reads a socket: the caller
- * appends what read() returned and calls this again (peers.h).
- * On RECV_OK, *used is the frame's size on the wire (remove that many bytes
- * from the buffer) and *payload is a malloc'd buffer of *len bytes that the
- * CALLER owns and must free() (NULL when *len is 0). On every other result
- * *payload is NULL and nothing needs freeing. For RECV_BAD, *why is a
+ * far from one peer, and opens it if a key is set. Never blocks and never
+ * reads a socket: the caller appends what read() returned and calls this
+ * again (peers.h).
+ * out is the CALLER's buffer of FRAME_MAX_PAYLOAD bytes: nothing is
+ * allocated here, so there is nothing to free. On RECV_OK, out holds the
+ * PLAINTEXT payload of *len bytes, and *used is the frame's size on the
+ * wire (remove that many bytes from buf). For RECV_BAD, *why is a
  * frame_result (bad magic, too long, bad MAC, ...). */
-int frame_parse(const uint8_t *buf, size_t avail, uint8_t *type, uint8_t **payload,
+int frame_parse(const uint8_t *buf, size_t avail, uint8_t *type, uint8_t *out,
                 uint32_t *len, size_t *used, int *why);
 
 #endif

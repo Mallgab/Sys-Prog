@@ -3,8 +3,8 @@
  * Every frame for a peer is first appended to that peer's output buffer and
  * then written with send(MSG_DONTWAIT): a write NEVER blocks the loop. What
  * the socket does not take now stays buffered, and the loop asks poll() for
- * POLLOUT until it is gone. (With blocking writes, two chats sending files
- * to each other could both wait in write() forever: neither would read.)
+ * POLLOUT until it is gone. (With blocking writes, one peer that stops
+ * reading would freeze the whole chat once its socket buffer was full.)
  *
  * Reading works the same way round: after poll() says a peer is readable,
  * ONE read() appends what is there to the peer's input buffer, and only
@@ -17,7 +17,6 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-#include "filexfer.h"
 #include "frame.h"
 
 #define PEERS_MAX     32
@@ -38,8 +37,6 @@ struct peer {
     uint8_t *out;                /* bytes not sent yet; malloc'd, owned by the
                                     entry, freed by peers_remove */
     size_t out_len, out_cap;
-    struct xfer_out send;        /* a file we are sending to it */
-    struct xfer_in recv;         /* a file it is sending to us */
 };
 
 struct peers {

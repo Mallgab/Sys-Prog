@@ -11,14 +11,14 @@ Each module is one `.c` and one `.h` in `src/`. An arrow means "calls".
 
 ```
                      main.c   arguments, the poll() loop, connect rule, commands
-             ┌─────────┬──────┴───┬──────────┬──────────┐
-             v         v          v          v          v
-       discovery.c  peers.c    net.c     filexfer.c    ui.c
-       UDP beacons  TCP table  sockets   /file state   output and
-       "heard"      in / out   frames    both ways     typed commands
+             ┌─────────┬──────┴───┬──────────┐
+             v         v          v          v
+       discovery.c  peers.c    net.c       ui.c
+       UDP beacons  TCP table  sockets     output and
+       "heard"      in / out   frames      typed commands
        table        buffers    sealing
-             │                    │          │
-             └───────> frame.c <──┴──────────┘   every wire format, field by field
+             │                    │
+             └───────> frame.c <──┘   every wire format, field by field
                                   │
                                   v
                               crypto.c  ──>  third_party/monocypher.c
@@ -27,13 +27,12 @@ Each module is one `.c` and one `.h` in `src/`. An arrow means "calls".
 
 | Module | Owns | Main functions |
 |---|---|---|
-| `main.c` | `struct app`: the whole state (static in `main`) | `main` (the loop), `on_beacon` (connect rule), `on_accept`, `on_peer`, `handle_frame`, `on_hello`, `on_stdin`, `send_text`, `start_file`, `pump_files` |
+| `main.c` | `struct app`: the whole state (static in `main`) | `main` (the loop), `on_beacon` (connect rule), `on_accept`, `on_peer`, `handle_frame`, `on_hello`, `on_stdin`, `send_text` |
 | `discovery.c` | the UDP socket, our beacon, the `heard` table (64 entries) | `discovery_open`, `discovery_send_if_due`, `discovery_receive`, `discovery_expire`, `discovery_is_local` |
 | `peers.c` | the TCP table (32 entries), each peer's input and output buffer | `peers_add`, `peers_remove`, `peer_read`, `peer_consume`, `peer_queue`, `peer_flush` |
-| `net.c` | the key, one static output frame buffer | `read_all`, `write_all`, `net_listen`, `net_connect`, `frame_build`, `frame_parse` |
-| `frame.c` | nothing: callers pass the buffers | `*_encode` / `*_decode` for header, HELLO, MSG, FILE_*, beacon; `nick_valid`, `file_name_valid` |
+| `net.c` | the key, one static output frame buffer | `net_listen`, `net_connect`, `frame_build`, `frame_parse` |
+| `frame.c` | nothing: callers pass the buffers | `*_encode` / `*_decode` for header, HELLO, MSG, beacon; `nick_valid` |
 | `crypto.c` | nothing | `chat_key_from_passphrase`, `chat_seal`, `chat_open`, `chat_random`, `chat_wipe` |
-| `filexfer.c` | open files of transfers in progress | `xfer_out_start` / `next` / `stop`, `xfer_in_begin` / `data` / `end` / `abort` |
 | `ui.c` | nothing | `ui_parse`, `ui_message`, `ui_status`, `ui_help` |
 
 **Who frees what** (also commented at each allocation):
@@ -42,12 +41,12 @@ Each module is one `.c` and one `.h` in `src/`. An arrow means "calls".
 |---|---|---|
 | a peer's output buffer `p->out` (grows, at most 1 MiB) | the peer entry | `peers_remove` |
 | a peer's input buffer `p->in` (64 KiB + 12, on its first read) | the peer entry | `peers_remove` |
-| a received payload (`frame_parse` result) | `on_peer` | `free(payload)` right after `handle_frame` |
-| file descriptors of transfers | `struct xfer_out` / `xfer_in` | `xfer_out_stop` / `xfer_in_abort` (called by `peers_remove`) |
 | `getifaddrs` lists | the function that asked | `freeifaddrs` in the same function |
 
-Everything else is static or on the stack. At shutdown `main` removes every peer, closes
-the UDP and listening sockets and wipes the key, so Valgrind sees no leaks.
+Everything else is static or on the stack. A received payload, for example, is decrypted
+into one static 64 KiB buffer in `on_peer` that every frame reuses, so it is never freed.
+At shutdown `main` removes every peer, closes the UDP and listening sockets and wipes the
+key, so Valgrind sees no leaks.
 
 ## The poll loop
 
@@ -62,8 +61,7 @@ the UDP and listening sockets and wipes the key, so Valgrind sees no leaks.
             │      [2] stdin                  POLLIN  (-1 after EOF)    │
             │      [3..] every peer           POLLIN, + POLLOUT if its  │
             │                                 output buffer is not empty│
-            │ 5. poll(), sleeping until the next beacon (at most 1 s),  │
-            │    or not at all if a file chunk can be made now          │
+            │ 5. poll(), sleeping until the next beacon (at most 1 s)   │
             └──────────────────────────────┬────────────────────────────┘
                                            │ something is ready
                                            │ (EINTR from Ctrl-C: back to the top,
@@ -73,11 +71,9 @@ the UDP and listening sockets and wipes the key, so Valgrind sees no leaks.
             │ 6. each peer:  readable -> on_peer: one read(), handle    │
             │                            every whole frame now buffered │
             │                writable -> peer_flush: send what is left  │
-            │ 7. pump_files: one 32 KiB file chunk to each peer whose   │
-            │                output buffer is empty                     │
-            │ 8. listener readable -> accept, send our HELLO            │
-            │ 9. UDP readable      -> a beacon: "* found", connect rule │
-            │10. stdin readable    -> read, handle each complete line   │
+            │ 7. listener readable -> accept, send our HELLO            │
+            │ 8. UDP readable      -> a beacon: "* found", connect rule │
+            │ 9. stdin readable    -> read, handle each complete line   │
             └──────────────────────────────┬────────────────────────────┘
                                            │
                                            └──> back to 1, until g_stop
@@ -97,7 +93,7 @@ died gives an error code (EPIPE) instead of killing the program.
 - **Output.** `frame_build` makes the bytes, `peer_queue` appends them to the peer's
   output buffer, and `peer_flush` sends with `send(MSG_DONTWAIT)`: whatever the socket
   does not take now stays buffered, and the loop asks for POLLOUT. With blocking writes,
-  two chats sending files to each other could both wait in `write()` forever.
+  one peer that stops reading would freeze the whole chat once its socket buffer is full.
 
 ### The connect rule
 
@@ -177,15 +173,15 @@ alice types `hi bob` and presses Enter; bob sees `[14:02:11] <alice>: hi bob`.
     connection.
 12. **Whole payload?** If fewer than `payload_len` bytes are buffered, stop here and wait
     for the next `poll()`. Here all 69 bytes came in one segment.
-13. **Decrypt.** `take_payload` allocates the plaintext buffer (17 bytes) and calls
-    `chat_open`: `crypto_aead_unlock` checks the MAC first and decrypts only if it is
+13. **Decrypt.** `take_payload` calls `chat_open`, which writes the plaintext (17 bytes)
+    into `on_peer`'s static payload buffer: `crypto_aead_unlock` checks the MAC first and decrypts only if it is
     right. Wrong key or a changed byte -> "authentication failed", close.
 14. **Handle.** `peer_consume` removes the 69 bytes from the buffer; `handle_frame` sees
     `FT_MSG`, checks that alice has sent HELLO, and `msg_decode` reads the timestamp and
     the text.
 15. **Print.** `ui_message` prints `[14:02:11] <alice>: hi bob`, turning any control
-    character into `?` (so a peer cannot send terminal escape sequences). Then
-    `free(payload)`.
+    character into `?` (so a peer cannot send terminal escape sequences). Nothing to
+    free: the next frame reuses the same buffer.
 
 ## Discovery
 
@@ -201,22 +197,3 @@ alice types `hi bob` and presses Enter; bob sees `[14:02:11] <alice>: hi bob`.
 
 The instance id is 4 random bytes from `getrandom` (macOS: `getentropy`), never 0. It
 tells apart two chats with the same nick and decides who connects.
-
-## File transfer
-
-```
-sender (per peer: struct xfer_out)            receiver (per peer: struct xfer_in)
-  /file photo.png
-  FILE_BEGIN id, size, "photo.png"  ───────>  checks the name, creates downloads/photo.png
-                                              with O_EXCL (exists? photo-1.png, ...)
-  FILE_DATA id, 32 KiB   (one per loop pass,
-  FILE_DATA id, 32 KiB    only when the peer's
-  ...                     output buffer is empty) -> appends, hashes with BLAKE2b
-  FILE_END id, BLAKE2b-256  ───────────────>  size and hash match? keep it:
-                                              "* received downloads/photo.png (..., hash OK)"
-                                              no? delete it
-```
-
-A file to three peers is three independent transfers (each with its own open file), so
-a slow peer does not hold back a fast one. Chat lines keep flowing between the chunks.
-If the sender disconnects in the middle, the receiver deletes the partial file.

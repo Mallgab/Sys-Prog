@@ -3,7 +3,7 @@
 The chat needs no address: each machine broadcasts a UDP beacon on port 47474, and the
 other connects over TCP to the port in that beacon. So both machines must be on the
 **same local network**, and that network must let broadcasts and direct connections
-through. This checklist goes from "same code" to "messages and files cross".
+through. This checklist goes from "same code" to "messages cross".
 
 ## 1. The same code on both
 
@@ -112,9 +112,7 @@ On machine A run `./chat --nick mac` and on machine B run `./chat --nick kali`:
 1. Both print `* found ... at <other machine's IP>:<port>` and `* ... joined`.
 2. `/peers` on each shows the **other machine's IP**, not 127.0.0.1.
 3. A line typed on one appears on the other.
-4. `/file photo.bin` on one, then `sha256sum photo.bin` (macOS: `shasum -a 256`) on the
-   sender and `sha256sum downloads/photo.bin` on the receiver: the same hash.
-5. On a Linux side, `sudo tcpdump -l -i eth0 -A 'tcp and greater 100'` (the interface
+4. On a Linux side, `sudo tcpdump -l -i eth0 -A 'tcp and greater 100'` (the interface
    from `ip -brief address`) shows only `CHAT` headers and random bytes (encrypted); run
    both chats with `--plain` and the typed text appears.
-6. Ctrl-C on one: the other prints `* ... left`.
+5. Ctrl-C on one: the other prints `* ... left`.

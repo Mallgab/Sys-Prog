@@ -6,8 +6,9 @@ A chat for the terminal with **no server**: every copy of the program finds the 
 with UDP broadcast and talks to each of them over its own TCP connection.
 
 - Minimum task: two terminals on one Linux machine find each other and chat.
-- Extras: **group chat** (full mesh), **encryption** (XChaCha20-Poly1305),
-  **file transfer** (`/file`), and **two machines** on one network.
+- Extras: **group chat** (full mesh), **encryption** (XChaCha20-Poly1305) and **two
+  machines** on one network. (File transfer was built, then removed again to keep the
+  code small.)
 - One process, one thread, one `poll()` loop. C17, no libraries to install.
 
 ```
@@ -17,9 +18,6 @@ with UDP broadcast and talks to each of them over its own TCP connection.
 * bob joined
 [14:02:11] <bob>: hi alice
 hello bob
-/file photo.png
-* sending photo.png (5000000 bytes) to 1 peer(s)
-* sent photo.png to bob (5000000 bytes)
 ```
 
 ## Build and run
@@ -57,7 +55,6 @@ Type a line and press Enter to send it to everyone.
 | Command | What it does |
 |---|---|
 | a normal line | sent to every connected peer |
-| `/file PATH` | sends the file to every peer; they save it in `downloads/` |
 | `/peers` | lists the connected peers: nick, instance id, IP:port |
 | `/help` | lists the commands |
 | `/quit` | leaves (so do Ctrl-C and Ctrl-D) |
@@ -70,7 +67,6 @@ What you see:
 | `* bob joined` | the TCP connection is up and bob's HELLO arrived |
 | `[14:02:11] <bob>: text` | a message (time from the sender's clock) |
 | `* bob left` | bob said BYE, its connection closed, or it was silent for 10 s |
-| `* received downloads/x.png (N bytes, hash OK)` | a file arrived and its BLAKE2b hash matched |
 | `* refused a frame from ...: reason; closing that connection` | bad input: only that connection is closed |
 
 ## Make targets and tests
@@ -81,18 +77,17 @@ What you see:
 | `make debug` | rebuilds with `-fsanitize=address,undefined` |
 | `make test` | all tests below except Valgrind (about 2 minutes) |
 | `make clean` | removes everything `make` built |
-| `bash tests/valgrind.sh` | Linux only: three chats and a file transfer under Valgrind |
+| `bash tests/valgrind.sh` | Linux only: three chats under Valgrind |
 
 | Test | What it proves |
 |---|---|
-| `tests/test_frame.c` | every wire format: round trips, big endian, 64 KiB limit, `0xFFFFFFFF`, bad magic and version, unsafe file names |
+| `tests/test_frame.c` | every wire format: round trips, big endian, 64 KiB limit, `0xFFFFFFFF`, bad magic and version |
 | `tests/test_crypto.c` | seal and open, wrong key, one flipped bit, changed header, fresh nonces |
 | `tests/smoke.sh` | the minimum task: two chats, no address, each gets the other's message (encrypted and `--plain`) |
 | `tests/group.sh` | three chats: full mesh, every message once, `kill -9` and Ctrl-C each give one "left" |
 | `tests/crypto.sh` | chats with different keys or `--plain` never join and say so once |
-| `tests/file.sh` | text, 5 MiB and empty files byte-identical; `name-1.txt` instead of overwriting; files both ways at once |
 | `tests/fallback.sh` | a peer that cannot be reached (NAT) still gets connected |
-| `tests/hostile.sh` | wrong magic and version, `0xFFFFFFFF`, half a frame, injected messages, escapes, `../` names, bad MAC |
+| `tests/hostile.sh` | wrong magic and version, `0xFFFFFFFF`, half a frame, injected messages, escapes, bad MAC |
 | `tests/valgrind.sh` | 0 errors, nothing definitely or possibly lost |
 
 The tests start real chats on UDP 47474, so **no other chat may run on the same network**
@@ -132,9 +127,6 @@ every up IPv4 interface):
 |---|---|
 | 0x01 HELLO | instance_id (4), nick_len (1), nick |
 | 0x02 MSG | timestamp (8, seconds since 1970), text |
-| 0x03 FILE_BEGIN | file_id (4), size (8), name_len (1), name |
-| 0x04 FILE_DATA | file_id (4), data (1 B – 32 KiB) |
-| 0x05 FILE_END | file_id (4), BLAKE2b-256 hash of the file (32) |
 | 0x06 BYE | empty |
 | other | ignored, the connection stays open |
 
@@ -148,10 +140,9 @@ data: it is readable, but changing it makes the MAC fail.
 main.c       command line, the poll() loop, the connect rule, commands
 discovery.c  UDP beacons and the table of chats heard ("found")
 peers.c      TCP connections: per-peer input and output buffers
-net.c        sockets, read_all / write_all, frame_build / frame_parse (+ sealing)
+net.c        sockets, frame_build / frame_parse (+ sealing)
 frame.c      every wire format, field by field
 crypto.c     Monocypher: key from passphrase, seal / open
-filexfer.c   one outgoing and one incoming file per peer
 ui.c         everything printed, and parsing what is typed
 ```
 
@@ -166,7 +157,6 @@ lower instance id opens the TCP connection, so N chats form a full mesh. See
 |---|---|---|
 | Group chat | three terminals, then `ss -tnp \| grep chat` shows 3 connections (6 lines) | lower id connects to higher id; a typed line goes to every peer |
 | Encryption | `sudo tcpdump -l -i lo -A 'tcp' \| grep --line-buffered -i pineapple` shows the word with `--plain` and nothing without | XChaCha20-Poly1305 per frame, key = BLAKE2b(passphrase) |
-| File transfer | `/file photo.png`, then `sha256sum photo.png downloads/photo.png` | BEGIN, 32 KiB chunks one per loop pass, END with BLAKE2b; never overwrites |
 | Two machines | [TWO-MACHINES.md](TWO-MACHINES.md): same commit, `ip -brief address`, firewall, hotspot | beacons go to every interface's broadcast; connect to the beacon's source address |
 
 `tcpdump -l` matters: without it tcpdump buffers 4 KiB before passing anything to `grep`.
@@ -186,20 +176,17 @@ lower instance id opens the TCP connection, so N chats form a full mesh. See
   WSL2 without mirrored networking) it works only because the other side connects.
 - **A failing connect can freeze the loop for up to 1 s** (the connect timeout); it is
   retried every 10 s, not at every beacon.
-- **Files:** one file at a time per peer (`/file` again while one is going says so), no
-  resume, and no size limit on the receiving disk. A peer more than 1 MiB behind is
+- **No file transfer.** A peer more than 1 MiB behind (one that stopped reading) is
   disconnected.
 - **Sizes:** at most 32 peers, 64 chats heard, 4 096 bytes per typed line (longer lines
-  go in pieces), 255-byte file names.
+  go in pieces).
 
 ## Repository
 
 | Path | What |
 |---|---|
-| `src/` | the program (8 modules, `.c` + `.h` each) |
+| `src/` | the program (7 modules, `.c` + `.h` each) |
 | `third_party/` | Monocypher 4.0.2, unmodified, with `LICENCE.md` (BSD-2-Clause or CC0) |
 | `tests/` | unit tests and test scripts |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | modules, the poll loop, the frame, one message step by step |
 | [TWO-MACHINES.md](TWO-MACHINES.md) | checklist for two computers: network, firewall, WSL2, Chromebook |
-| [VIDEO-SCRIPT.md](VIDEO-SCRIPT.md) | the shot list for the submission video |
-| [AI-LOG.md](AI-LOG.md) | what was done with an AI assistant (Claude Code) and what I did |

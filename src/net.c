@@ -1,9 +1,8 @@
-/* net.c -- reliable I/O, TCP sockets, and whole frames on a socket. */
+/* net.c -- TCP sockets, and building and parsing whole frames. */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -11,42 +10,6 @@
 #include "crypto.h"
 #include "frame.h"
 #include "net.h"
-
-ssize_t read_all(int fd, void *buf, size_t n)
-{
-    uint8_t *p = buf;
-    size_t done = 0;
-
-    while (done < n) {
-        ssize_t r = read(fd, p + done, n - done);
-        if (r < 0) {
-            if (errno == EINTR)
-                continue;            /* a signal interrupted us: try again */
-            return -1;
-        }
-        if (r == 0)
-            break;                   /* the peer closed */
-        done += (size_t)r;           /* a short read is normal on TCP */
-    }
-    return (ssize_t)done;
-}
-
-ssize_t write_all(int fd, const void *buf, size_t n)
-{
-    const uint8_t *p = buf;
-    size_t done = 0;
-
-    while (done < n) {
-        ssize_t w = write(fd, p + done, n - done);
-        if (w < 0) {
-            if (errno == EINTR)
-                continue;
-            return -1;
-        }
-        done += (size_t)w;
-    }
-    return (ssize_t)done;
-}
 
 int net_listen(uint16_t port, uint16_t *actual_port)
 {
@@ -161,47 +124,33 @@ const uint8_t *frame_build(uint8_t type, const uint8_t *payload, uint32_t len,
     return g_out;
 }
 
-/* Copies or (with a key) opens the payload of one complete frame.
- * wire points into the caller's buffer (borrowed). On RECV_OK *payload is a
- * malloc'd copy of the plaintext, owned by the caller (NULL when empty). */
+/* Copies or (with a key) opens the payload of one complete frame into out
+ * (the caller's buffer, FRAME_MAX_PAYLOAD bytes). wire points into the
+ * received bytes. *len is the wire length on entry, the plaintext length
+ * on return. */
 static int take_payload(const uint8_t hdr[FRAME_HEADER_LEN], const uint8_t *wire,
-                        uint8_t **payload, uint32_t *len, int *why)
+                        uint8_t *out, uint32_t *len, int *why)
 {
-    uint32_t plain_len = *len;
-    uint8_t empty[1];                    /* target for an empty plaintext */
-    uint8_t *plain;
-
-    if (g_have_key) {
-        if (*len < CRYPTO_OVERHEAD) {    /* no room for nonce + MAC */
-            *why = FRAME_BAD_MAC;
-            return RECV_BAD;
-        }
-        plain_len = *len - CRYPTO_OVERHEAD;
+    if (!g_have_key) {
+        memcpy(out, wire, *len);
+        return RECV_OK;
     }
-    plain = plain_len > 0 ? malloc(plain_len) : NULL;
-    if (plain_len > 0 && plain == NULL)
-        return RECV_ERROR;
-    if (g_have_key) {
-        if (chat_open(g_key, hdr, FRAME_HEADER_LEN, wire, *len,
-                      plain != NULL ? plain : empty) != 0) {
-            free(plain);
-            *why = FRAME_BAD_MAC;
-            return RECV_BAD;
-        }
-    } else if (plain_len > 0) {
-        memcpy(plain, wire, plain_len);
+    /* Too short for nonce + MAC, or the MAC is wrong: chat_open checks the
+     * MAC first and writes plaintext only if it is right. */
+    if (*len < CRYPTO_OVERHEAD ||
+        chat_open(g_key, hdr, FRAME_HEADER_LEN, wire, *len, out) != 0) {
+        *why = FRAME_BAD_MAC;
+        return RECV_BAD;
     }
-    *payload = plain;                    /* ownership moves to the caller */
-    *len = plain_len;
+    *len -= CRYPTO_OVERHEAD;
     return RECV_OK;
 }
 
-int frame_parse(const uint8_t *buf, size_t avail, uint8_t *type, uint8_t **payload,
+int frame_parse(const uint8_t *buf, size_t avail, uint8_t *type, uint8_t *out,
                 uint32_t *len, size_t *used, int *why)
 {
     int rc;
 
-    *payload = NULL;
     *len = 0;
     *used = 0;
 
@@ -223,7 +172,7 @@ int frame_parse(const uint8_t *buf, size_t avail, uint8_t *type, uint8_t **paylo
     if (avail - FRAME_HEADER_LEN < *len)
         return RECV_MORE;
     *used = FRAME_HEADER_LEN + (size_t)*len;
-    rc = take_payload(buf, buf + FRAME_HEADER_LEN, payload, len, why);
+    rc = take_payload(buf, buf + FRAME_HEADER_LEN, out, len, why);
     if (rc != RECV_OK) {
         *len = 0;
         *used = 0;

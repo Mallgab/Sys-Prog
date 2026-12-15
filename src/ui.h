@@ -11,7 +11,6 @@ enum command {
     CMD_PEERS,     /* /peers */
     CMD_HELP,      /* /help */
     CMD_QUIT,      /* /quit */
-    CMD_FILE,      /* /file PATH: the path starts at line + 6 */
     CMD_UNKNOWN    /* another "/..." */
 };
 
