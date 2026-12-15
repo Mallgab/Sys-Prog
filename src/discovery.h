@@ -1,6 +1,5 @@
-/* discovery.h -- finding other chats with UDP broadcast beacons, and the table
- * of instances we have heard (which is NOT the table of TCP connections:
- * that is peers.h). No server is involved: every chat both sends and listens. */
+/* discovery.h -- finding other chats with UDP broadcast beacons on port 47474,
+ * and the table of chats heard (not the TCP connections: that is peers.h). */
 #ifndef DISCOVERY_H
 #define DISCOVERY_H
 
@@ -12,57 +11,53 @@
 
 #define DISC_PORT           47474
 #define BEACON_INTERVAL_MS  2000
-#define HEARD_TIMEOUT_MS    10000   /* not heard for 10 s = gone */
+#define HEARD_TIMEOUT_MS    10000
 #define HEARD_MAX           64
 
-/* One instance whose beacon we heard. */
+/* A chat whose beacon we heard: ip is where the beacon came from.
+ * first_heard_ms, next_try_ms, connect_failed and refused are for the
+ * connect rule in main.c. */
 struct heard {
-    int used;                       /* 0 = free slot */
+    int used;
     uint32_t id;
     char nick[NICK_MAX + 1];
-    struct in_addr ip;              /* where its beacon came from */
-    uint16_t tcp_port;              /* the port it listens on */
+    struct in_addr ip;
+    uint16_t tcp_port;
     long last_heard_ms;
-    long first_heard_ms;            /* for the "connect anyway" rule (main.c) */
-    long next_try_ms;               /* no connect attempt before this */
-    int connect_failed;             /* the last attempt failed (reported once) */
-    int refused;                    /* it refused our key: do not reconnect */
+    long first_heard_ms;
+    long next_try_ms;
+    int connect_failed;
+    int refused;
 };
 
+/* The UDP socket, our beacon (built once) and a fixed table of chats heard. */
 struct discovery {
-    int fd;                         /* UDP socket bound to 0.0.0.0:47474 */
+    int fd;
     uint32_t my_id;
-    uint8_t beacon[BEACON_MAX_LEN]; /* our beacon, built once */
+    uint8_t beacon[BEACON_MAX_LEN];
     size_t beacon_len;
     long next_send_ms;
-    struct heard heard[HEARD_MAX];  /* fixed table, no allocation */
+    struct heard heard[HEARD_MAX];
 };
 
-/* 4 random bytes for the instance id (chat_random). Never 0.
- * Returns 0 or -1. */
+/* 4 random bytes, never 0. Returns 0 or -1. */
 int discovery_random_id(uint32_t *id);
 
-/* Opens the shared UDP socket and builds our beacon. Returns 0 or -1. */
 int discovery_open(struct discovery *d, uint32_t my_id, uint16_t tcp_port,
                    const char *nick);
 
-/* Sends our beacon if BEACON_INTERVAL_MS has passed since the last one. */
 void discovery_send_if_due(struct discovery *d, long now_ms);
 
-/* The UDP socket is readable: reads one datagram. Returns the table entry it
- * refreshed, or NULL if the datagram was ours or malformed. *is_new is set
- * when this instance was not in the table before. */
+/* Reads one datagram. Returns the entry it refreshed (*is_new if new), or
+ * NULL if it was our own beacon or malformed. */
 struct heard *discovery_receive(struct discovery *d, long now_ms, int *is_new);
 
-/* 1 if ip is this machine: 127.x.x.x or the address of one of our network
- * interfaces. A chat on the same machine can be heard under any of them. */
+/* 1 if ip is this machine (127.x or one of our interface addresses). */
 int discovery_is_local(struct in_addr ip);
 
-/* The entry for instance id, or NULL. */
 struct heard *discovery_find(struct discovery *d, uint32_t id);
 
-/* Removes every entry not heard for HEARD_TIMEOUT_MS and writes their ids to
- * gone[] (at most max). Returns how many were removed. */
+/* Removes chats silent for HEARD_TIMEOUT_MS; their ids go to gone[]. */
 int discovery_expire(struct discovery *d, long now_ms, uint32_t *gone, int max);
 
 void discovery_close(struct discovery *d);

@@ -6,7 +6,7 @@
 
 #include "ui.h"
 
-/* 1 if line is exactly the command word (nothing after it). */
+/* 1 if line is exactly the command word, with nothing after it. */
 static int is_cmd(const char *line, size_t len, const char *word)
 {
     size_t n = strlen(word);
@@ -28,6 +28,8 @@ enum command ui_parse(const char *line, size_t len)
     return CMD_UNKNOWN;
 }
 
+/* The text comes from a peer: control characters are printed as '?',
+ * so it cannot send terminal escape sequences. */
 void ui_message(const char *nick, uint64_t timestamp, const char *text, size_t len)
 {
     time_t t = (time_t)timestamp;

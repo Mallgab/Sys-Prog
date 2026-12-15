@@ -1,4 +1,4 @@
-/* peers.c -- the fixed-size table of TCP connections and their output. */
+/* peers.c -- the fixed-size table of TCP connections and their buffers. */
 #include <errno.h>
 #include <stdlib.h>
 #include <string.h>
@@ -12,6 +12,7 @@ void peers_init(struct peers *ps)
     memset(ps, 0, sizeof *ps);
 }
 
+/* A new entry starts with no buffers (in = out = NULL). */
 struct peer *peers_add(struct peers *ps, int fd, uint32_t id)
 {
     struct peer *p;
@@ -19,7 +20,7 @@ struct peer *peers_add(struct peers *ps, int fd, uint32_t id)
     if (ps->count >= PEERS_MAX)
         return NULL;
     p = &ps->list[ps->count++];
-    memset(p, 0, sizeof *p);     /* in = out = NULL: no buffers yet */
+    memset(p, 0, sizeof *p);
     p->fd = fd;
     p->id = id;
     return p;
@@ -41,20 +42,21 @@ struct peer *peers_find_id(struct peers *ps, uint32_t id)
     return NULL;
 }
 
+/* The input buffer is allocated on the first read. It always has room:
+ * frame_parse refuses headers longer than one frame, and whole frames are
+ * consumed. EINTR or EAGAIN means "nothing now", not an error. */
 ssize_t peer_read(struct peer *p)
 {
     ssize_t r;
 
     if (p->in == NULL) {
-        p->in = malloc(PEER_IN_SIZE);       /* the entry owns it from now on */
+        p->in = malloc(PEER_IN_SIZE);
         if (p->in == NULL)
             return -1;
     }
-    /* The buffer always has room: frame_parse refuses a header that claims
-     * more than one frame can hold, and complete frames are consumed. */
     r = read(p->fd, p->in + p->in_len, PEER_IN_SIZE - p->in_len);
     if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
-        return 1;                           /* nothing now: not an error */
+        return 1;
     if (r > 0)
         p->in_len += (size_t)r;
     return r;
@@ -66,6 +68,7 @@ void peer_consume(struct peer *p, size_t n)
     p->in_len -= n;
 }
 
+/* The buffer doubles as needed, up to PEER_OUT_MAX. */
 int peer_queue(struct peer *p, const uint8_t *bytes, size_t n)
 {
     if (n == 0)
@@ -77,7 +80,7 @@ int peer_queue(struct peer *p, const uint8_t *bytes, size_t n)
         uint8_t *bigger;
         while (cap < p->out_len + n)
             cap *= 2;
-        bigger = realloc(p->out, cap);      /* the entry keeps owning it */
+        bigger = realloc(p->out, cap);
         if (bigger == NULL)
             return -1;
         p->out = bigger;
@@ -88,6 +91,8 @@ int peer_queue(struct peer *p, const uint8_t *bytes, size_t n)
     return 0;
 }
 
+/* MSG_DONTWAIT: send what fits now; EAGAIN means the socket is full, so
+ * the rest stays buffered until POLLOUT. */
 int peer_flush(struct peer *p)
 {
     size_t done = 0;
@@ -98,7 +103,7 @@ int peer_flush(struct peer *p)
             if (errno == EINTR)
                 continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK)
-                break;                       /* the socket is full: later */
+                break;
             return -1;
         }
         done += (size_t)w;
@@ -110,6 +115,7 @@ int peer_flush(struct peer *p)
     return 0;
 }
 
+/* The last entry fills the hole, so the table has no gaps. */
 void peers_remove(struct peers *ps, struct peer *p)
 {
     struct peer *last = &ps->list[ps->count - 1];
@@ -118,6 +124,6 @@ void peers_remove(struct peers *ps, struct peer *p)
     free(p->in);
     close(p->fd);
     if (p != last)
-        *p = *last;              /* the last entry fills the hole */
+        *p = *last;
     ps->count--;
 }

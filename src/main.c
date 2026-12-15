@@ -1,27 +1,8 @@
-/* main.c -- command line and the one poll() loop.
- *
+/* main.c -- command line, the connect rule and the one poll() loop.
  *   ./chat --nick NAME [--port P] [--key PASSPHRASE] [--plain]
- *
- * One process, one thread. Every loop pass:
- *   1. send our beacon if 2 s have passed; drop instances silent for 10 s
- *   2. poll() the listening socket, the UDP socket, stdin and every peer
- *   3. handle whatever poll() said is readable
- * Nothing is ever read before poll() reports it, so nothing waits on one
- * peer while another has data (except inside one frame; see README limits).
- *
- * Connect rule: when we hear a beacon from an instance we have no connection
- * to, we connect only if OUR instance id is LOWER. So every pair of chats
- * gets exactly one TCP connection, and N chats form a full mesh.
- * Exception: if 6 s after its first beacon the lower one still has not
- * connected, the higher one connects anyway. That happens when the lower
- * one cannot reach us (it sits behind NAT, e.g. Linux on a Chromebook or in
- * WSL, or our firewall blocks it), but we can reach it. Not if anything at
- * its address ever connected to us: then it CAN reach us, and it stayed
- * away for a reason (e.g. it refused our key). If both connect at
- * once, both sides keep the connection the LOWER id started (on_hello).
- *
- * Every frame payload is encrypted (crypto.h) unless --plain is given.
- * Writes never block: frames wait in each peer's output buffer (peers.h). */
+ * One process, one thread: nothing is read before poll() says it is ready.
+ * Connect rule: the LOWER instance id connects, so each pair gets one
+ * connection; after 6 s the higher id connects anyway (for peers behind NAT). */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <poll.h>
@@ -40,35 +21,38 @@
 #include "peers.h"
 #include "ui.h"
 
+/* A failed connect is retried after RETRY_AFTER_MS, because each attempt
+ * can freeze the loop for up to CONNECT_TIMEOUT_MS. A longer typed line
+ * than LINE_MAX_BYTES is sent in pieces. */
 #define CONNECT_TIMEOUT_MS 1000
-#define FALLBACK_AFTER_MS  6000    /* higher id connects after this long */
-#define HELLO_DEADLINE_MS  10000   /* a connection must say HELLO by then */
-#define RETRY_AFTER_MS     10000   /* after a failed connect (each try can
-                                      freeze the loop for up to 1 s) */
-#define LINE_MAX_BYTES     4096    /* a longer typed line is sent in pieces */
+#define FALLBACK_AFTER_MS  6000
+#define HELLO_DEADLINE_MS  10000
+#define RETRY_AFTER_MS     10000
+#define LINE_MAX_BYTES     4096
 
-/* Bytes typed on stdin that do not end in '\n' yet. */
+/* Typed bytes that do not end in '\n' yet. open is 0 after end of input. */
 struct line_buf {
-    int open;                      /* 0 after EOF */
+    int open;
     char buf[LINE_MAX_BYTES];
     size_t len;
 };
 
-/* The whole program state. Owner: main() (static storage in main). */
+/* The whole program state (static in main). reached_by and reached_locally
+ * record who has connected to us, for the "connect anyway" rule. */
 struct app {
-    const char *nick;              /* points into argv */
+    const char *nick;
     uint32_t my_id;
     int listen_fd;
     struct discovery disc;
     struct peers peers;
     struct line_buf in;
-    struct in_addr reached_by[16]; /* other machines that have connected to us */
+    struct in_addr reached_by[16];
     int n_reached_by;
-    int reached_locally;           /* a chat on this machine has connected to us */
+    int reached_locally;
 };
 
-/* Set by SIGINT/SIGTERM. The handler does nothing else: the loop sees the
- * flag and shuts down cleanly (BYE to everyone, close everything). */
+/* Set by SIGINT/SIGTERM; the handler does nothing else. The loop sees the
+ * flag and shuts down cleanly. */
 static volatile sig_atomic_t g_stop = 0;
 
 static void on_signal(int sig)
@@ -95,15 +79,15 @@ static void usage(void)
             CRYPTO_DEFAULT_PASSPHRASE);
 }
 
-/* The command line. Strings point into argv. */
+/* The command line; strings point into argv, key NULL = default passphrase. */
 struct options {
     const char *nick;
     uint16_t port;
-    const char *key;               /* NULL = the default passphrase */
+    const char *key;
     int plain;
 };
 
-/* Returns 0, or -1 for a bad command line. */
+/* Returns -1 for a bad command line, also for --key together with --plain. */
 static int parse_args(int argc, char **argv, struct options *o)
 {
     memset(o, 0, sizeof *o);
@@ -131,14 +115,14 @@ static int parse_args(int argc, char **argv, struct options *o)
     if (o->nick == NULL || !nick_valid(o->nick, strlen(o->nick)))
         return -1;
     if (o->plain && o->key != NULL)
-        return -1;                 /* a key and no encryption: contradiction */
+        return -1;
     return 0;
 }
 
 /* ---------- connections ---------- */
 
-/* Queues one frame for p and writes what the socket takes now.
- * Returns 0, or -1 if the connection should be closed. */
+/* Queues one frame and sends what the socket takes now.
+ * -1 means: close this connection. */
 static int send_frame(struct peer *p, uint8_t type, const uint8_t *payload, size_t len)
 {
     size_t total;
@@ -157,8 +141,8 @@ static int send_hello(struct app *a, struct peer *p)
     return send_frame(p, FT_HELLO, payload, n);
 }
 
-/* Closes a connection. A peer that had joined gets exactly one "left" line:
- * after this it is no longer in the table, so it cannot be closed twice. */
+/* The only place that prints "left", once: after this the peer is no
+ * longer in the table, so it cannot be closed twice. */
 static void close_peer(struct app *a, struct peer *p)
 {
     if (p->hello_done)
@@ -166,25 +150,20 @@ static void close_peer(struct app *a, struct peer *p)
     peers_remove(&a->peers, p);
 }
 
-/* The peer refused our key (or we refused its). If we know its instance id
- * (we connected to it), remember that, so we do not reconnect to it at
- * every beacon: one "refused" line instead of one every 2 s. */
+/* Different keys: remember it (if we know its id), so we do not reconnect
+ * at every beacon. Without an id, reached_from() stops the retries. */
 static void mark_refused(struct app *a, const struct peer *p)
 {
     struct heard *h = p->id != 0 ? discovery_find(&a->disc, p->id) : NULL;
 
-    /* If it connected to us we may not know its id, but then we will not
-     * "connect anyway" to it either: see reached_from(). */
     if (h != NULL)
         h->refused = 1;
 }
 
-/* 1 if some connection from this address has come in: chats there can
- * reach us, so they do not need the "connect anyway" rule. */
+/* 1 if a connection from this address has come in: chats there can reach
+ * us. All addresses of this machine (127.x and our LAN address) count as one. */
 static int reached_from(const struct app *a, struct in_addr ip)
 {
-    /* One machine can be heard as 127.0.0.1 AND as its LAN address (Linux
-     * delivers both broadcasts), so all its addresses count as one. */
     if (discovery_is_local(ip))
         return a->reached_locally;
     for (int i = 0; i < a->n_reached_by; i++)
@@ -193,7 +172,7 @@ static int reached_from(const struct app *a, struct in_addr ip)
     return 0;
 }
 
-/* Takes ownership of fd: adds it to the table and sends our HELLO.
+/* Takes over fd and sends our HELLO; a full table closes fd instead.
  * outgoing: 1 if we connected, 0 if we accepted. */
 static void add_connection(struct app *a, int fd, uint32_t id, int outgoing)
 {
@@ -201,7 +180,7 @@ static void add_connection(struct app *a, int fd, uint32_t id, int outgoing)
 
     if (p == NULL) {
         fprintf(stderr, "chat: too many peers, closing a new connection\n");
-        close(fd);                 /* the table did not take it, so it is ours */
+        close(fd);
         return;
     }
     p->outgoing = outgoing;
@@ -210,6 +189,8 @@ static void add_connection(struct app *a, int fd, uint32_t id, int outgoing)
         close_peer(a, p);
 }
 
+/* Records who reached us, then adds the connection with id 0: its HELLO
+ * will tell us who it is. */
 static void on_accept(struct app *a)
 {
     struct sockaddr_in sa;
@@ -217,15 +198,17 @@ static void on_accept(struct app *a)
     int fd = accept(a->listen_fd, (struct sockaddr *)&sa, &sl);
 
     if (fd < 0)
-        return;                    /* e.g. EINTR or the client gave up */
+        return;
     if (discovery_is_local(sa.sin_addr))
         a->reached_locally = 1;
     else if (!reached_from(a, sa.sin_addr) && a->n_reached_by < 16)
         a->reached_by[a->n_reached_by++] = sa.sin_addr;
-    add_connection(a, fd, 0, 0);   /* id 0: its HELLO will tell us who it is */
+    add_connection(a, fd, 0, 0);
 }
 
-/* The UDP socket is readable: one beacon. */
+/* One beacon, then the connect rule. We do NOT connect if: already
+ * connected; it refused our key; it has the lower id (unless 6 s passed and
+ * it never reached us); or a connect to it failed less than 10 s ago. */
 static void on_beacon(struct app *a)
 {
     int is_new;
@@ -238,20 +221,20 @@ static void on_beacon(struct app *a)
     if (is_new)
         ui_status("found %s at %s:%u", h->nick, inet_ntoa(h->ip), (unsigned)h->tcp_port);
 
-    /* The connect rule. */
     if (peers_find_id(&a->peers, h->id) != NULL)
-        return;                    /* already connected to this instance */
+        return;
     if (h->refused)
-        return;                    /* different key: trying again cannot help */
+        return;
     if (a->my_id > h->id &&
         (now - h->first_heard_ms < FALLBACK_AFTER_MS || reached_from(a, h->ip)))
-        return;                    /* it has the lower id: it connects to us */
+        return;
     if (now < h->next_try_ms)
-        return;                    /* failed recently: do not freeze the loop again */
+        return;
 
+    /* A failure is reported once, not at every beacon. */
     fd = net_connect(h->ip, h->tcp_port, CONNECT_TIMEOUT_MS);
     if (fd < 0) {
-        if (!h->connect_failed)    /* say it once, not at every beacon */
+        if (!h->connect_failed)
             fprintf(stderr, "chat: cannot connect to %s at %s:%u: %s (firewall or NAT on "
                             "its side?); trying again every %d s, and it may connect to us\n",
                     h->nick, inet_ntoa(h->ip), (unsigned)h->tcp_port, strerror(errno),
@@ -264,9 +247,8 @@ static void on_beacon(struct app *a)
     add_connection(a, fd, h->id, 1);
 }
 
-/* A connection that has not sent HELLO 10 s after it was opened is closed.
- * Otherwise 32 idle "nc" connections would fill the table and keep every
- * real chat out. Downward loop: close_peer moves entries. */
+/* Closes connections with no HELLO after 10 s, so idle "nc" connections
+ * cannot fill the table. Downward loop: close_peer moves entries. */
 static void expire_silent(struct app *a)
 {
     long now = now_ms();
@@ -281,7 +263,7 @@ static void expire_silent(struct app *a)
     }
 }
 
-/* Instances not heard for 10 s are gone: close their connection. */
+/* Chats not heard for 10 s are gone: close their connection ("left"). */
 static void expire_heard(struct app *a)
 {
     uint32_t gone[HEARD_MAX];
@@ -290,10 +272,12 @@ static void expire_heard(struct app *a)
     for (int i = 0; i < n; i++) {
         struct peer *p = peers_find_id(&a->peers, gone[i]);
         if (p != NULL)
-            close_peer(a, p);      /* prints "* nick left" */
+            close_peer(a, p);
     }
 }
 
+/* A bad HELLO usually means only one side uses --plain. A second HELLO
+ * changes nothing; a HELLO with our own id means we reached ourselves. */
 static void on_hello(struct app *a, struct peer *p, const uint8_t *pl, uint32_t len)
 {
     uint32_t id;
@@ -308,29 +292,29 @@ static void on_hello(struct app *a, struct peer *p, const uint8_t *pl, uint32_t 
         return;
     }
     if (p->hello_done)
-        return;                    /* a second HELLO changes nothing */
+        return;
     if (id == a->my_id) {
-        close_peer(a, p);          /* we connected to ourselves */
+        close_peer(a, p);
         return;
     }
-    other = NULL;                  /* another connection to the same instance? */
+
+    /* Both sides connected at once: keep the connection the LOWER id
+     * started. Both compute the same answer, so both close the same one.
+     * The loser is removed silently (no "left"). */
+    other = NULL;
     for (int i = 0; i < a->peers.count; i++)
         if (&a->peers.list[i] != p && a->peers.list[i].id == id)
             other = &a->peers.list[i];
     if (other != NULL) {
-        /* Both sides connected at once. Keep the connection the LOWER id
-         * started: both sides compute the same answer, so both close the
-         * same one. p was started by the lower id if we started it and we
-         * are lower, or it started it and it is lower. */
         int p_by_lower = p->outgoing ? (a->my_id < id) : (id < a->my_id);
         int fd = p->fd;
         if (!p_by_lower) {
-            peers_remove(&a->peers, p);    /* silently: other stays */
+            peers_remove(&a->peers, p);
             return;
         }
         joined_before = other->hello_done;
-        peers_remove(&a->peers, other);    /* silently: p takes over */
-        p = peers_find_fd(&a->peers, fd);  /* removing moved the entries */
+        peers_remove(&a->peers, other);
+        p = peers_find_fd(&a->peers, fd);
     }
     p->id = id;
     memcpy(p->nick, nick, sizeof nick);
@@ -339,7 +323,8 @@ static void on_hello(struct app *a, struct peer *p, const uint8_t *pl, uint32_t 
         ui_status("%s joined", p->nick);
 }
 
-/* Acts on one whole frame from p. p may be closed when this returns. */
+/* Acts on one whole frame; p may be closed afterwards. A message before
+ * HELLO is refused; an unknown type is ignored. */
 static void handle_frame(struct app *a, struct peer *p, uint8_t type,
                          const uint8_t *payload, uint32_t len)
 {
@@ -361,29 +346,28 @@ static void handle_frame(struct app *a, struct peer *p, uint8_t type,
         break;
     }
     case FT_BYE:
-        close_peer(a, p);          /* prints "* nick left" */
+        close_peer(a, p);
         break;
     default:
-        break;                     /* unknown type: ignore, keep the connection */
+        break;
     }
 }
 
-/* A peer socket is readable: ONE read(), then every whole frame that is now
- * in its buffer. Half a frame just waits there for the next read, so a peer
- * that stops in the middle of a frame cannot freeze the loop. */
+/* ONE read(), then every whole frame now in the buffer; half a frame waits
+ * for the next read. payload is one static buffer reused for every frame:
+ * nothing is allocated, and closing p cannot free it. The frame is consumed
+ * before it is handled, and p is looked up again each time, because a
+ * handler may close it. */
 static void on_peer(struct app *a, int fd)
 {
-    /* The plaintext of one frame. Owner: on_peer; reused for every frame,
-     * so nothing is allocated per frame and nothing has to be freed. It is
-     * not inside the peer, so a handler that closes p cannot free it. */
     static uint8_t payload[FRAME_MAX_PAYLOAD];
     struct peer *p = peers_find_fd(&a->peers, fd);
     ssize_t r;
 
     if (p == NULL)
-        return;                    /* closed earlier in this loop pass */
+        return;
     r = peer_read(p);
-    if (r <= 0) {                  /* closed, or a read error */
+    if (r <= 0) {
         close_peer(a, p);
         return;
     }
@@ -396,10 +380,10 @@ static void on_peer(struct app *a, int fd)
 
         p = peers_find_fd(&a->peers, fd);
         if (p == NULL)
-            return;                /* the last frame closed it (BYE, bad frame) */
+            return;
         rc = frame_parse(p->in, p->in_len, &type, payload, &len, &used, &why);
         if (rc == RECV_MORE)
-            return;                /* the rest has not arrived yet */
+            return;
         if (rc == RECV_BAD) {
             ui_status("refused a frame from %s: %s; closing that connection",
                       p->hello_done ? p->nick : "a new connection", frame_result_str(why));
@@ -408,19 +392,18 @@ static void on_peer(struct app *a, int fd)
             close_peer(a, p);
             return;
         }
-        peer_consume(p, used);     /* before handling: the handler may close p */
+        peer_consume(p, used);
         handle_frame(a, p, type, payload, len);
     }
 }
 
 /* ---------- typing ---------- */
 
-/* Sends one text line to every peer. A peer whose write fails is closed;
- * the loop runs DOWNWARD because peers_remove moves the last entry into
- * the hole, and the last entry has then already been visited. */
+/* Sends one line to every peer. Downward loop: closing a peer moves the
+ * last entry into its place, and that one was already visited. */
 static void send_text(struct app *a, const char *text, size_t len)
 {
-    static uint8_t payload[MSG_HEAD_LEN + LINE_MAX_BYTES];   /* owner: send_text */
+    static uint8_t payload[MSG_HEAD_LEN + LINE_MAX_BYTES];
     size_t n = msg_encode(payload, (uint64_t)time(NULL), text, len);
 
     for (int i = a->peers.count - 1; i >= 0; i--) {
@@ -457,7 +440,9 @@ static void on_line(struct app *a, const char *line, size_t len)
     }
 }
 
-/* stdin is readable: read what is there and handle every complete line. */
+/* Reads what was typed and handles every complete line. End of input
+ * (Ctrl-D, end of a pipe) leaves; a full buffer with no newline is sent
+ * as it is. */
 static void on_stdin(struct app *a)
 {
     struct line_buf *in = &a->in;
@@ -469,7 +454,7 @@ static void on_stdin(struct app *a)
             g_stop = 1;
         return;
     }
-    if (r == 0) {                  /* Ctrl-D or end of a pipe: leave */
+    if (r == 0) {
         if (in->len > 0)
             on_line(a, in->buf, in->len);
         in->open = 0;
@@ -484,7 +469,7 @@ static void on_stdin(struct app *a)
         memmove(in->buf, nl + 1, rest);
         in->len = rest;
     }
-    if (in->len == sizeof in->buf) {   /* full and no newline: send it anyway */
+    if (in->len == sizeof in->buf) {
         on_line(a, in->buf, in->len);
         in->len = 0;
     }
@@ -492,22 +477,24 @@ static void on_stdin(struct app *a)
 
 /* ---------- main ---------- */
 
+/* SIGPIPE ignored: writing to a dead peer gives EPIPE instead of killing
+ * us. No SA_RESTART, so Ctrl-C interrupts poll() at once. */
 static void install_signals(void)
 {
     struct sigaction sa;
 
-    signal(SIGPIPE, SIG_IGN);      /* writing to a dead peer gives EPIPE instead */
+    signal(SIGPIPE, SIG_IGN);
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_signal;
     sigemptyset(&sa.sa_mask);
-    sa.sa_flags = 0;               /* no SA_RESTART: poll() returns EINTR at once */
+    sa.sa_flags = 0;
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 }
 
 int main(int argc, char **argv)
 {
-    static struct app a;           /* zeroed; about 4 KiB + tables */
+    static struct app a;
     struct options opt;
     uint16_t port;
     const char *mode;
@@ -518,17 +505,21 @@ int main(int argc, char **argv)
     }
     a.nick = opt.nick;
     port = opt.port;
+
+    /* The local copy of the key is wiped as soon as net.c has its own. */
     if (opt.plain) {
         mode = "PLAIN TEXT (--plain): anyone on the network can read";
     } else {
-        uint8_t key[CRYPTO_KEY_LEN];   /* wiped as soon as net.c has its copy */
+        uint8_t key[CRYPTO_KEY_LEN];
         chat_key_from_passphrase(key, opt.key != NULL ? opt.key : CRYPTO_DEFAULT_PASSPHRASE);
         net_set_key(key);
         chat_wipe(key, sizeof key);
         mode = opt.key != NULL ? "encrypted (XChaCha20-Poly1305, your --key)"
                                : "encrypted (XChaCha20-Poly1305, DEFAULT key: use --key)";
     }
-    setvbuf(stdout, NULL, _IOLBF, 0);   /* each line appears at once, also in a pipe */
+
+    /* Line-buffered: each line appears at once, also in a pipe. */
+    setvbuf(stdout, NULL, _IOLBF, 0);
     install_signals();
 
     if (discovery_random_id(&a.my_id) != 0) {
@@ -561,20 +552,23 @@ int main(int argc, char **argv)
         expire_heard(&a);
         expire_silent(&a);
 
+        /* The poll list: listener, UDP socket, stdin (-1 after end of input,
+         * poll skips it), then every peer; POLLOUT while it has bytes queued. */
         fds[0].fd = a.listen_fd;
         fds[1].fd = a.disc.fd;
-        fds[2].fd = a.in.open ? STDIN_FILENO : -1;   /* poll() skips fd -1 */
+        fds[2].fd = a.in.open ? STDIN_FILENO : -1;
         for (int i = 0; i < npeers; i++)
             fds[3 + i].fd = a.peers.list[i].fd;
         for (int i = 0; i < 3 + npeers; i++) {
             fds[i].events = POLLIN;
             fds[i].revents = 0;
         }
-        for (int i = 0; i < npeers; i++)       /* bytes waiting: tell us when */
-            if (a.peers.list[i].out_len > 0)   /* the socket takes more */
+        for (int i = 0; i < npeers; i++)
+            if (a.peers.list[i].out_len > 0)
                 fds[3 + i].events |= POLLOUT;
 
-        /* Sleep until data arrives or the next beacon is due (at most 1 s). */
+        /* Sleep until something is ready or the next beacon is due (at most
+         * 1 s). EINTR is a signal: the while condition checks g_stop. */
         wait = a.disc.next_send_ms - now_ms();
         if (wait < 0)
             wait = 0;
@@ -583,13 +577,13 @@ int main(int argc, char **argv)
         r = poll(fds, (nfds_t)(3 + npeers), (int)wait);
         if (r < 0) {
             if (errno == EINTR)
-                continue;          /* a signal: the while condition checks g_stop */
+                continue;
             perror("chat: poll");
             break;
         }
 
-        /* Peers first. on_peer looks each fd up again, so a peer closed
-         * earlier in this pass is simply skipped. */
+        /* Peers first. Each fd is looked up again, so a peer closed earlier
+         * in this pass is skipped. */
         for (int i = 0; i < npeers; i++) {
             struct peer *p;
             if (fds[3 + i].revents & (POLLIN | POLLHUP | POLLERR))
@@ -602,15 +596,16 @@ int main(int argc, char **argv)
             on_accept(&a);
         if (fds[1].revents & POLLIN)
             on_beacon(&a);
-        /* POLLNVAL too: macOS cannot poll some files (e.g. stdin from
-         * /dev/null) and says so; read() then returns 0 = end of input. */
+
+        /* POLLNVAL too: macOS cannot poll stdin from /dev/null; read() then
+         * returns 0, end of input. */
         if (fds[2].revents & (POLLIN | POLLHUP | POLLERR | POLLNVAL))
             on_stdin(&a);
     }
 
-    /* Clean shutdown: BYE to every peer, then close every fd and free every
-     * buffer. Best effort: a peer that is not reading may miss the BYE, but
-     * it still sees the connection close. */
+    /* Clean shutdown: BYE to every peer, close every fd, free every buffer,
+     * wipe the key. A peer that is not reading may miss the BYE, but still
+     * sees the connection close. */
     while (a.peers.count > 0) {
         struct peer *p = &a.peers.list[a.peers.count - 1];
         (void)send_frame(p, FT_BYE, NULL, 0);
@@ -618,7 +613,7 @@ int main(int argc, char **argv)
     }
     discovery_close(&a.disc);
     close(a.listen_fd);
-    net_set_key(NULL);             /* wipes the key */
+    net_set_key(NULL);
     ui_status("bye");
     return 0;
 }

@@ -11,6 +11,7 @@
 #include "crypto.h"
 #include "discovery.h"
 
+/* 0 means "id not known yet", so it is never used. */
 int discovery_random_id(uint32_t *id)
 {
     uint8_t b[4];
@@ -19,10 +20,12 @@ int discovery_random_id(uint32_t *id)
         if (chat_random(b, sizeof b) != 0)
             return -1;
         *id = get_be32(b);
-    } while (*id == 0);                      /* 0 means "not known yet" */
+    } while (*id == 0);
     return 0;
 }
 
+/* Several chats on one machine all bind 47474 (SO_REUSEADDR + SO_REUSEPORT),
+ * and each gets every broadcast. The first beacon goes out at once. */
 int discovery_open(struct discovery *d, uint32_t my_id, uint16_t tcp_port,
                    const char *nick)
 {
@@ -32,13 +35,11 @@ int discovery_open(struct discovery *d, uint32_t my_id, uint16_t tcp_port,
     memset(d, 0, sizeof *d);
     d->my_id = my_id;
     d->beacon_len = beacon_encode(d->beacon, tcp_port, my_id, nick);
-    d->next_send_ms = 0;                     /* the first beacon goes out at once */
+    d->next_send_ms = 0;
 
     d->fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (d->fd < 0)
         return -1;
-    /* Several chats on one machine all bind 47474: REUSEADDR + REUSEPORT.
-     * A broadcast is then delivered to every one of them. */
     if (setsockopt(d->fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one) < 0 ||
         setsockopt(d->fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one) < 0 ||
         setsockopt(d->fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof one) < 0)
@@ -56,6 +57,7 @@ fail:
     return -1;
 }
 
+/* A failed send is not fatal: the next beacon comes in 2 s. */
 static void send_to(int fd, const uint8_t *buf, size_t len, struct in_addr dst)
 {
     struct sockaddr_in sa;
@@ -64,24 +66,23 @@ static void send_to(int fd, const uint8_t *buf, size_t len, struct in_addr dst)
     sa.sin_family = AF_INET;
     sa.sin_addr = dst;
     sa.sin_port = htons(DISC_PORT);
-    /* A failed send is not fatal: the next beacon comes in 2 s. */
     (void)sendto(fd, buf, len, 0, (struct sockaddr *)&sa, sizeof sa);
 }
 
+/* Every 2 s: to 127.255.255.255 (this machine), then to the broadcast
+ * address of every network we are on (Wi-Fi, Ethernet, VM network). */
 void discovery_send_if_due(struct discovery *d, long now_ms)
 {
-    struct ifaddrs *list, *ifa;          /* owned here: freed below */
+    struct ifaddrs *list, *ifa;
     struct in_addr lo;
 
     if (now_ms < d->next_send_ms)
         return;
     d->next_send_ms = now_ms + BEACON_INTERVAL_MS;
 
-    /* 1. Chats on this machine. */
     inet_pton(AF_INET, "127.255.255.255", &lo);
     send_to(d->fd, d->beacon, d->beacon_len, lo);
 
-    /* 2. Chats on every network we are on (Wi-Fi, Ethernet, VM network). */
     if (getifaddrs(&list) != 0)
         return;
     for (ifa = list; ifa != NULL; ifa = ifa->ifa_next) {
@@ -119,9 +120,13 @@ struct heard *discovery_find(struct discovery *d, uint32_t id)
     return NULL;
 }
 
+/* The buffer has one spare byte, so a too-long datagram is noticed and
+ * refused. Malformed beacons and our own are dropped. A new chat is
+ * connected to at the address its first beacon came from; when the table
+ * is full, newcomers are ignored. */
 struct heard *discovery_receive(struct discovery *d, long now_ms, int *is_new)
 {
-    uint8_t buf[BEACON_MAX_LEN + 1];     /* +1: a too-long datagram is visible */
+    uint8_t buf[BEACON_MAX_LEN + 1];
     struct sockaddr_in from;
     socklen_t from_len = sizeof from;
     char nick[NICK_MAX + 1];
@@ -135,9 +140,9 @@ struct heard *discovery_receive(struct discovery *d, long now_ms, int *is_new)
     if (r < 0)
         return NULL;
     if (beacon_decode(buf, (size_t)r, &port, &id, nick) != FRAME_OK)
-        return NULL;                     /* malformed: drop it */
+        return NULL;
     if (id == d->my_id)
-        return NULL;                     /* our own beacon came back */
+        return NULL;
 
     h = discovery_find(d, id);
     if (h == NULL) {
@@ -145,10 +150,10 @@ struct heard *discovery_receive(struct discovery *d, long now_ms, int *is_new)
             if (!d->heard[i].used)
                 h = &d->heard[i];
         if (h == NULL)
-            return NULL;                 /* table full: ignore newcomers */
+            return NULL;
         h->used = 1;
         h->id = id;
-        h->ip = from.sin_addr;           /* first address heard: connect here */
+        h->ip = from.sin_addr;
         h->refused = 0;
         h->first_heard_ms = now_ms;
         h->next_try_ms = 0;

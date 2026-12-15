@@ -1,43 +1,42 @@
-/* frame.c -- encode and decode every wire format. This is the ONE place that
- * knows the field order: to change a format, change its offsets here.
- * No allocation in this file: callers pass the buffers. */
+/* frame.c -- encode and decode every wire format. The only file that knows
+ * the field order: to change a format, change its offsets here. */
 #include <string.h>
 
 #include "frame.h"
 
 static const uint8_t MAGIC[4] = { 'C', 'H', 'A', 'T' };
 
-/* TCP frame header. */
+/* Header: magic (4) | version (1) | type (1) | reserved (2) | length (4). */
 enum {
-    HDR_MAGIC    = 0,    /* 4 bytes */
-    HDR_VERSION  = 4,    /* 1 */
-    HDR_TYPE     = 5,    /* 1 */
-    HDR_RESERVED = 6,    /* 2, always 0 */
-    HDR_LEN      = 8     /* 4, big endian; header ends at 12 */
+    HDR_MAGIC    = 0,
+    HDR_VERSION  = 4,
+    HDR_TYPE     = 5,
+    HDR_RESERVED = 6,
+    HDR_LEN      = 8
 };
 
-/* HELLO payload. */
+/* HELLO: instance_id (4) | nick_len (1) | nick. */
 enum {
-    HELLO_ID       = 0,  /* 4 */
-    HELLO_NICK_LEN = 4,  /* 1 */
-    HELLO_NICK     = 5   /* nick_len bytes */
+    HELLO_ID       = 0,
+    HELLO_NICK_LEN = 4,
+    HELLO_NICK     = 5
 };
 
-/* MSG payload. */
+/* MSG: timestamp (8, seconds since 1970) | text (the rest). */
 enum {
-    MSG_TIMESTAMP = 0,   /* 8, seconds since 1970 */
-    MSG_TEXT      = 8    /* the rest of the payload */
+    MSG_TIMESTAMP = 0,
+    MSG_TEXT      = 8
 };
 
-/* UDP beacon. */
+/* Beacon: magic (4) | version (1) | type (1) | port (2) | id (4) | nick_len (1) | nick. */
 enum {
-    BC_MAGIC    = 0,     /* 4 */
-    BC_VERSION  = 4,     /* 1 */
-    BC_TYPE     = 5,     /* 1, FT_BEACON */
-    BC_PORT     = 6,     /* 2 */
-    BC_ID       = 8,     /* 4 */
-    BC_NICK_LEN = 12,    /* 1 */
-    BC_NICK     = 13     /* nick_len bytes */
+    BC_MAGIC    = 0,
+    BC_VERSION  = 4,
+    BC_TYPE     = 5,
+    BC_PORT     = 6,
+    BC_ID       = 8,
+    BC_NICK_LEN = 12,
+    BC_NICK     = 13
 };
 
 /* ---------- big endian ---------- */
@@ -67,9 +66,9 @@ uint16_t get_be16(const uint8_t *p)
     return (uint16_t)((p[0] << 8) | p[1]);
 }
 
+/* Cast before shifting: p[0] << 24 on a plain int could overflow. */
 uint32_t get_be32(const uint8_t *p)
 {
-    /* Cast before shifting: p[0] << 24 on a plain int could overflow. */
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] << 8)  |  (uint32_t)p[3];
 }
@@ -94,13 +93,14 @@ const char *frame_result_str(int r)
     }
 }
 
+/* No control characters: a nick is printed, so no escape sequences. */
 int nick_valid(const char *nick, size_t len)
 {
     if (len == 0 || len > NICK_MAX)
         return 0;
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)nick[i];
-        if (c < 0x20 || c == 0x7f)   /* no escape sequences in the terminal */
+        if (c < 0x20 || c == 0x7f)
             return 0;
     }
     return 1;
@@ -118,6 +118,8 @@ void frame_header_encode(uint8_t out[FRAME_HEADER_LEN], uint8_t type,
     put_be32(out + HDR_LEN, payload_len);
 }
 
+/* The length is checked here, before anyone allocates or waits for the
+ * payload. An unknown type is not an error: the receiver ignores it. */
 int frame_header_decode(const uint8_t in[FRAME_HEADER_LEN], uint8_t *type,
                         uint32_t *payload_len)
 {
@@ -128,18 +130,19 @@ int frame_header_decode(const uint8_t in[FRAME_HEADER_LEN], uint8_t *type,
     if (in[HDR_VERSION] != FRAME_VERSION)
         return FRAME_BAD_VERSION;
     len = get_be32(in + HDR_LEN);
-    if (len > FRAME_MAX_PAYLOAD)       /* checked BEFORE anyone allocates */
+    if (len > FRAME_MAX_PAYLOAD)
         return FRAME_TOO_LONG;
-    *type = in[HDR_TYPE];              /* an unknown type is not an error here */
+    *type = in[HDR_TYPE];
     *payload_len = len;
     return FRAME_OK;
 }
 
 /* ---------- payloads ---------- */
 
+/* The nick was already checked by main.c (1..NICK_MAX bytes). */
 size_t hello_encode(uint8_t *out, uint32_t instance_id, const char *nick)
 {
-    size_t n = strlen(nick);           /* main.c checked 1..NICK_MAX */
+    size_t n = strlen(nick);
 
     put_be32(out + HELLO_ID, instance_id);
     out[HELLO_NICK_LEN] = (uint8_t)n;
@@ -199,6 +202,7 @@ size_t beacon_encode(uint8_t *out, uint16_t tcp_port, uint32_t instance_id,
     return BC_NICK + n;
 }
 
+/* A beacon must have exactly the right length, a valid nick and port != 0. */
 int beacon_decode(const uint8_t *p, size_t len, uint16_t *tcp_port,
                   uint32_t *instance_id, char nick[NICK_MAX + 1])
 {

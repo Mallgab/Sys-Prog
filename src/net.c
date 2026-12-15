@@ -11,6 +11,8 @@
 #include "frame.h"
 #include "net.h"
 
+/* SO_REUSEADDR: a restarted chat can bind again at once. getsockname gives
+ * the real port when port was 0. */
 int net_listen(uint16_t port, uint16_t *actual_port)
 {
     struct sockaddr_in sa;
@@ -20,7 +22,6 @@ int net_listen(uint16_t port, uint16_t *actual_port)
 
     if (fd < 0)
         return -1;
-    /* A restarted chat can bind the port again at once. */
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     memset(&sa, 0, sizeof sa);
     sa.sin_family = AF_INET;
@@ -32,10 +33,13 @@ int net_listen(uint16_t port, uint16_t *actual_port)
         close(fd);
         return -1;
     }
-    *actual_port = ntohs(sa.sin_port);   /* the real port, also when port was 0 */
+    *actual_port = ntohs(sa.sin_port);
     return fd;
 }
 
+/* Non-blocking only while connecting, so we can give up after timeout_ms.
+ * Writable means finished; SO_ERROR says whether it worked. Then the socket
+ * is blocking again (it is only read after poll). */
 int net_connect(struct in_addr ip, uint16_t port, int timeout_ms)
 {
     struct sockaddr_in sa;
@@ -52,7 +56,6 @@ int net_connect(struct in_addr ip, uint16_t port, int timeout_ms)
     sa.sin_addr = ip;
     sa.sin_port = htons(port);
 
-    /* Non-blocking only while connecting, so we can stop after timeout_ms. */
     flags = fcntl(fd, F_GETFL);
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
         goto fail;
@@ -66,7 +69,6 @@ int net_connect(struct in_addr ip, uint16_t port, int timeout_ms)
             errno = ETIMEDOUT;
             goto fail;
         }
-        /* Writable means "finished": SO_ERROR tells success or failure. */
         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &elen) < 0)
             goto fail;
         if (err != 0) {
@@ -74,7 +76,7 @@ int net_connect(struct in_addr ip, uint16_t port, int timeout_ms)
             goto fail;
         }
     }
-    if (fcntl(fd, F_SETFL, flags) < 0)   /* blocking again (reads come after poll) */
+    if (fcntl(fd, F_SETFL, flags) < 0)
         goto fail;
     return fd;
 fail:
@@ -84,8 +86,7 @@ fail:
     return -1;
 }
 
-/* The key from --key, or none with --plain. Owner: net.c; wiped by
- * net_set_key(NULL) at shutdown. */
+/* The key (none with --plain). Wiped by net_set_key(NULL) at shutdown. */
 static uint8_t g_key[CRYPTO_KEY_LEN];
 static int g_have_key = 0;
 
@@ -100,20 +101,21 @@ void net_set_key(const uint8_t *key)
     }
 }
 
-/* Header + payload are built here first, then copied to a peer's output
- * buffer. Owner: net.c (static storage; one thread, so one buffer is enough). */
+/* Every outgoing frame is built here, then copied to a peer's output
+ * buffer. One thread, so one static buffer is enough. */
 static uint8_t g_out[FRAME_HEADER_LEN + FRAME_MAX_PAYLOAD];
 
+/* Never builds a frame we would refuse ourselves. With a key, the header is
+ * the associated data: authenticated, not encrypted. */
 const uint8_t *frame_build(uint8_t type, const uint8_t *payload, uint32_t len,
                            size_t *total)
 {
     size_t wire_len = (size_t)len + (g_have_key ? CRYPTO_OVERHEAD : 0);
 
     if (wire_len > FRAME_MAX_PAYLOAD)
-        return NULL;                     /* never send what we would refuse */
+        return NULL;
     frame_header_encode(g_out, type, (uint32_t)wire_len);
     if (g_have_key) {
-        /* The header is the associated data: authenticated, not encrypted. */
         if (chat_seal(g_key, g_out, FRAME_HEADER_LEN, payload, len,
                       g_out + FRAME_HEADER_LEN) != 0)
             return NULL;
@@ -124,10 +126,8 @@ const uint8_t *frame_build(uint8_t type, const uint8_t *payload, uint32_t len,
     return g_out;
 }
 
-/* Copies or (with a key) opens the payload of one complete frame into out
- * (the caller's buffer, FRAME_MAX_PAYLOAD bytes). wire points into the
- * received bytes. *len is the wire length on entry, the plaintext length
- * on return. */
+/* Copies, or with a key opens, one whole payload into out. *len is the
+ * wire length on entry and the plaintext length on return. */
 static int take_payload(const uint8_t hdr[FRAME_HEADER_LEN], const uint8_t *wire,
                         uint8_t *out, uint32_t *len, int *why)
 {
@@ -135,8 +135,6 @@ static int take_payload(const uint8_t hdr[FRAME_HEADER_LEN], const uint8_t *wire
         memcpy(out, wire, *len);
         return RECV_OK;
     }
-    /* Too short for nonce + MAC, or the MAC is wrong: chat_open checks the
-     * MAC first and writes plaintext only if it is right. */
     if (*len < CRYPTO_OVERHEAD ||
         chat_open(g_key, hdr, FRAME_HEADER_LEN, wire, *len, out) != 0) {
         *why = FRAME_BAD_MAC;
@@ -146,6 +144,9 @@ static int take_payload(const uint8_t hdr[FRAME_HEADER_LEN], const uint8_t *wire
     return RECV_OK;
 }
 
+/* 1. wait for the 12-byte header; 2. check it at once, so a length of
+ * 0xFFFFFFFF is refused before we wait for anything; 3. wait for the whole
+ * payload, then copy or decrypt it. */
 int frame_parse(const uint8_t *buf, size_t avail, uint8_t *type, uint8_t *out,
                 uint32_t *len, size_t *used, int *why)
 {
@@ -153,14 +154,9 @@ int frame_parse(const uint8_t *buf, size_t avail, uint8_t *type, uint8_t *out,
 
     *len = 0;
     *used = 0;
-
-    /* 1. The 12-byte header. */
     if (avail < FRAME_HEADER_LEN)
         return RECV_MORE;
 
-    /* 2. Magic, version and length limit, as soon as the header is there:
-     *    a frame claiming 0xFFFFFFFF bytes is refused before we wait for it
-     *    or allocate anything. */
     rc = frame_header_decode(buf, type, len);
     if (rc != FRAME_OK) {
         *why = rc;
@@ -168,7 +164,6 @@ int frame_parse(const uint8_t *buf, size_t avail, uint8_t *type, uint8_t *out,
         return RECV_BAD;
     }
 
-    /* 3. The payload: wait until all of it is in the buffer. */
     if (avail - FRAME_HEADER_LEN < *len)
         return RECV_MORE;
     *used = FRAME_HEADER_LEN + (size_t)*len;
