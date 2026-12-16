@@ -190,3 +190,4 @@ lower instance id opens the TCP connection, so N chats form a full mesh. See
 | `tests/` | unit tests and test scripts |
 | [ARCHITECTURE.md](ARCHITECTURE.md) | modules, the poll loop, the frame, one message step by step |
 | [TWO-MACHINES.md](TWO-MACHINES.md) | checklist for two computers: network, firewall, WSL2, Chromebook |
+| [AI-LOG.md](AI-LOG.md) | what was done with an AI assistant (Claude Code) and what I did |
